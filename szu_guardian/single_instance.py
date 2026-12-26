@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import os
 import re
 from typing import Callable
 
@@ -24,6 +25,29 @@ class SingleInstance:
     def __init__(self, key: str | None = None):
         self.key = key or default_key()
         self.server: QLocalServer | None = None
+        self._startup_handle = None
+
+    def claim_startup(self) -> bool:
+        """Serialize simultaneous launches before cache cleanup and Qt listen."""
+        if os.name != "nt":
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        ctypes.set_last_error(0)
+        handle = kernel.CreateMutexW(None, False, "Local\\" + self.key + "-startup")
+        if not handle:
+            return False
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel.CloseHandle(handle)
+            return False
+        # A process-lifetime kernel handle: Windows also releases it on a crash.
+        self._startup_handle = handle
+        return True
 
     def notify_existing(self, message: bytes = MESSAGE_SHOW, timeout_ms: int = 600) -> bool:
         """Tell an already-running guardian about this launch.

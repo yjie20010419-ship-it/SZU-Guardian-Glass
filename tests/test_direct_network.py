@@ -4,8 +4,8 @@ from unittest.mock import patch
 
 from szu_guardian.direct_network import (
     AdapterDnsConfig,
-    DIRECT_DNS_SERVERS,
     DirectRoute,
+    PREFERRED_CAMPUS_NETWORK,
     local_ipv4_candidates,
 )
 
@@ -17,22 +17,23 @@ class DirectNetworkTests(unittest.TestCase):
         windows_adapter_dns_configs,
     ):
         windows_adapter_dns_configs.return_value = []
+        campus_example = str(PREFERRED_CAMPUS_NETWORK[42])
         with patch.object(
             socket,
             "gethostbyname_ex",
             return_value=(
                 "test-pc",
                 [],
-                ["198.18.0.1", "169.254.1.2", "172.30.8.9", "192.168.1.8"],
+                ["198.18.0.1", "169.254.1.2", "10.42.0.11", campus_example],
             ),
         ):
             result = local_ipv4_candidates()
 
-        self.assertEqual(result, ["172.30.8.9", "192.168.1.8"])
+        self.assertEqual(result, [campus_example, "10.42.0.11"])
 
     def test_rewrite_url_uses_direct_dns_result_and_preserves_host(self):
-        route = DirectRoute("172.30.8.9")
-        route._cache["net.szu.edu.cn"] = ["172.31.63.36"]
+        route = DirectRoute("10.42.0.11")
+        route._cache["net.szu.edu.cn"] = ["10.42.1.7"]
 
         url, host = route.rewrite_url(
             "https://net.szu.edu.cn/cgi-bin/get_challenge?callback=_"
@@ -41,7 +42,7 @@ class DirectNetworkTests(unittest.TestCase):
         self.assertEqual(host, "net.szu.edu.cn")
         self.assertEqual(
             url,
-            "https://172.31.63.36/cgi-bin/get_challenge?callback=_",
+            "https://10.42.1.7/cgi-bin/get_challenge?callback=_",
         )
 
     @patch("szu_guardian.direct_network.query_a_record")
@@ -53,53 +54,55 @@ class DirectNetworkTests(unittest.TestCase):
     ):
         adapter_configs.return_value = [
             AdapterDnsConfig(
-                source_ip="172.30.230.97",
-                dns_servers=("202.96.134.133", "202.96.128.166"),
+                source_ip="10.42.0.11",
+                dns_servers=("10.42.0.53", "10.42.0.54"),
+                if_index=37, gateway="10.42.0.1", hardware=True,
             )
         ]
-        query_a_record.return_value = ["172.31.63.36"]
+        query_a_record.return_value = ["10.42.1.7"]
 
         route = DirectRoute.discover()
 
-        self.assertEqual(route.source_ip, "172.30.230.97")
+        self.assertEqual(route.source_ip, "10.42.0.11")
         self.assertEqual(
             route.dns_servers,
-            ("202.96.134.133", "202.96.128.166", *DIRECT_DNS_SERVERS),
+            ("10.42.0.53", "10.42.0.54"),
         )
         query_a_record.assert_called_once_with(
             "net.szu.edu.cn",
-            "202.96.134.133",
-            "172.30.230.97",
+            "10.42.0.53",
+            "10.42.0.11",
+            if_index=37,
         )
 
     @patch("szu_guardian.direct_network.query_a_record")
     def test_cached_address_is_refreshed_after_expiry(self, query_a_record):
-        route = DirectRoute("172.30.8.9", dns_servers=("223.5.5.5",))
-        query_a_record.side_effect = [["172.31.63.36"], ["172.31.63.99"]]
+        route = DirectRoute("10.42.0.11", dns_servers=("10.42.0.53",))
+        query_a_record.side_effect = [["10.42.1.7"], ["10.42.1.8"]]
         with patch("szu_guardian.direct_network.time.monotonic", return_value=0.0):
-            self.assertEqual(route.resolve("net.szu.edu.cn"), ["172.31.63.36"])
+            self.assertEqual(route.resolve("net.szu.edu.cn"), ["10.42.1.7"])
         with patch("szu_guardian.direct_network.time.monotonic", return_value=60.0):
-            self.assertEqual(route.resolve("net.szu.edu.cn"), ["172.31.63.36"])
+            self.assertEqual(route.resolve("net.szu.edu.cn"), ["10.42.1.7"])
         with patch("szu_guardian.direct_network.time.monotonic", return_value=700.0):
-            self.assertEqual(route.resolve("net.szu.edu.cn"), ["172.31.63.99"])
+            self.assertEqual(route.resolve("net.szu.edu.cn"), ["10.42.1.8"])
         self.assertEqual(query_a_record.call_count, 2)
 
     @patch("szu_guardian.direct_network.query_a_record")
     def test_failed_refresh_keeps_last_known_address(self, query_a_record):
-        route = DirectRoute("172.30.8.9", dns_servers=("223.5.5.5",))
-        query_a_record.side_effect = [["172.31.63.36"], OSError("timeout")]
+        route = DirectRoute("10.42.0.11", dns_servers=("10.42.0.53",))
+        query_a_record.side_effect = [["10.42.1.7"], OSError("timeout")]
         with patch("szu_guardian.direct_network.time.monotonic", return_value=0.0):
             route.resolve("net.szu.edu.cn")
         with patch("szu_guardian.direct_network.time.monotonic", return_value=700.0):
-            self.assertEqual(route.resolve("net.szu.edu.cn"), ["172.31.63.36"])
+            self.assertEqual(route.resolve("net.szu.edu.cn"), ["10.42.1.7"])
 
     @patch("szu_guardian.direct_network.windows_adapter_dns_configs")
     def test_local_candidates_exclude_fake_ip_adapter(self, adapter_configs):
         adapter_configs.return_value = [
-            AdapterDnsConfig("172.30.230.97", ("202.96.134.133",)),
+            AdapterDnsConfig("10.42.0.11", ("10.42.0.53",)),
         ]
 
-        self.assertEqual(local_ipv4_candidates(), ["172.30.230.97"])
+        self.assertEqual(local_ipv4_candidates(), ["10.42.0.11"])
 
 
 if __name__ == "__main__":

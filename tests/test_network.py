@@ -7,6 +7,14 @@ from szu_guardian.network import ConnectionResult, NetworkClient
 from szu_guardian.srun import SrunDevice, SrunStatus
 
 
+def approved_route():
+    route = Mock()
+    route.source_ip = "10.42.0.11"
+    route.current.return_value = True
+    route.validate_campus.return_value = None
+    return route
+
+
 def response(url, status=200, text=""):
     value = Mock()
     value.url = url
@@ -63,6 +71,7 @@ class NetworkClientTests(unittest.TestCase):
             verify_delays=(0,),
         )
         config = AppConfig(username="user", password="password")
+        client.direct_route = approved_route()
 
         with (
             patch.object(
@@ -91,9 +100,11 @@ class NetworkClientTests(unittest.TestCase):
         def offline_then_login_then_online(url, **kwargs):
             nonlocal calls
             calls += 1
-            if calls <= 2:
-                return response("http://portal.local", text="login")
-            if calls == 3:
+            if calls <= 5:
+                redirect = response(url, status=302)
+                redirect.headers["Location"] = "http://172.30.255.42/"
+                return redirect
+            if calls == 6:
                 return response(
                     "http://172.30.255.42:801/eportal/portal/login/",
                     text='jsonpReturn({"result":1,"msg":"认证成功"});',
@@ -108,6 +119,7 @@ class NetworkClientTests(unittest.TestCase):
             verify_delays=(0,),
         )
 
+        client.direct_route = approved_route()
         result = client.ensure_connected(
             AppConfig(
                 username="user",
@@ -119,6 +131,7 @@ class NetworkClientTests(unittest.TestCase):
         self.assertTrue(result.connected)
         self.assertTrue(result.reconnected)
         self.assertIn("自动重连", result.message)
+        self.assertFalse(session.get.call_args_list[5].kwargs["allow_redirects"])
 
     def _teaching_client(self):
         session = Mock()
@@ -136,15 +149,15 @@ class NetworkClientTests(unittest.TestCase):
         two = SrunStatus(
             True,
             "ok",
-            online_ip="172.30.10.20",
-            login_time=1794465873,
+            online_ip="10.42.0.11",
+            login_time=1700000000,
             devices=(
-                SrunDevice("Macintosh", "172.28.1.50"),
-                SrunDevice("Windows", "172.30.10.20"),
+                SrunDevice("Macintosh", "10.41.0.12"),
+                SrunDevice("Windows", "10.42.0.11"),
             ),
         )
         three = replace(
-            two, devices=two.devices + (SrunDevice("Android", "172.28.1.9"),)
+            two, devices=two.devices + (SrunDevice("Android", "10.41.0.13"),)
         )
         srun = Mock()
         srun.status.side_effect = [two, two, three]
@@ -160,7 +173,8 @@ class NetworkClientTests(unittest.TestCase):
 
         self.assertEqual(len(first.notes), 1)
         self.assertIn("账号在线设备 2 台", first.notes[0])
-        self.assertIn("Windows 172.30.10.20（本机）", first.notes[0])
+        self.assertIn("当前地址匹配 1 台", first.notes[0])
+        self.assertNotIn("10.42.0.11", first.notes[0])
         self.assertEqual(second.notes, ())
         self.assertIn("账号在线设备 3 台", third.notes[0])
 
@@ -184,7 +198,8 @@ class NetworkClientTests(unittest.TestCase):
         login.assert_not_called()
         self.assertFalse(result.connected)
         self.assertFalse(result.login_attempted)  # so UU Remote is not restarted later
-        self.assertIn("不是认证问题", result.message)
+        self.assertNotIn("不是认证问题", result.message)
+        self.assertIn("未确认整体断网", result.message)
         self.assertIn("直连外网不可用", result.message)  # counted by the outage stats
 
     def test_two_of_three_probes_decide(self):
@@ -204,7 +219,8 @@ class NetworkClientTests(unittest.TestCase):
         answers["msftconnecttest"] = response("m", status=200, text="<html>portal</html>")
         result = client.check_connection()
         self.assertFalse(result.connected)
-        self.assertEqual(session.get.call_count, 2)  # two failures settle it
+        self.assertEqual(session.get.call_count, 4)  # third provider + HTTPS of failed Huawei
+        self.assertFalse(result.all_unreachable)
         self.assertIn("微软返回 200", result.message)
 
         session.get.reset_mock()
@@ -223,6 +239,7 @@ class NetworkClientTests(unittest.TestCase):
 
     def test_failed_recovery_reports_server_recheck(self):
         client = self._teaching_client()
+        client.direct_route = approved_route()
         config = AppConfig(username="user", password="password")
         offline = SrunStatus(False, "not_online_error")
         srun = Mock()
@@ -269,7 +286,7 @@ class NetworkClientTests(unittest.TestCase):
         teaching.assert_called_once_with(config)
         dormitory.assert_not_called()
 
-    def test_auto_mode_falls_back_to_dormitory(self):
+    def test_failed_teaching_request_does_not_disclose_credentials_to_dormitory(self):
         session = Mock()
         session.headers = {}
         client = NetworkClient(session=session, portal_session=session)
@@ -291,11 +308,10 @@ class NetworkClientTests(unittest.TestCase):
                 return_value="宿舍区认证成功",
             ) as dormitory,
         ):
-            result = client.send_login(config)
-
-        self.assertEqual(result, "宿舍区认证成功")
+            with self.assertRaises(ConnectionError):
+                client.send_login(config)
         teaching.assert_called_once_with(config)
-        dormitory.assert_called_once_with(config)
+        dormitory.assert_not_called()
 
 
 if __name__ == "__main__":

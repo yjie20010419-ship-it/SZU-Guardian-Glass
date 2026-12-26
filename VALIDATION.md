@@ -1,21 +1,34 @@
-# 验证记录
+# 离线测试与构建自检
 
-## 2026-11-12
+测试使用模拟的时钟、网络响应、账号、网卡、进程及连接表。无需真实校园网账号，也不需要手动断网、登出或重启 UU 远程。涉及 Windows 的检查应在 64 位 Windows 上运行。
 
-- 92 项自动化测试全部通过（`python -m unittest discover -s tests`）。
-- 在本机实际运行打包后的 exe，确认了以下几点：
-  - 程序解压到 `E:\Apps\Cache\SZU-Guardian`。启动时清理了 C 盘临时目录里 5 个旧的残留文件夹（共 474 MB）。
-  - 第二次打开 exe 时不会再起一个守护，而是切换到已经在运行的窗口（日志：“程序已在运行，已切换到当前窗口”）。
-  - Windows 标题栏跟着主题色变化（截取真实窗口确认）。
-  - 认证服务器状态查询（只读）返回了在线设备列表，日志按预期写入。
-  - 用 UU 远程的真实进程测试上线判断：`GameViewerServer.exe` 识别到 7 条服务器连接。
-  - 用 11-11、11-12 的真实日志计算掉线统计，结果与人工核对一致（11-12：4 次，最长 14:07–14:39）。
-- 精简后的 exe 用 `--ui-smoke` 自检模式离屏渲染了各个页面，确认 SVG 图标、字体、托盘图标都正常。
+## 在源码目录运行测试
 
-- 检测逻辑改版后（证书校验、三选二探针、快速复查），在本机真实网络上验证：三个探针 184 ms 判定在线；开启证书校验后认证服务器查询正常、`ac_id` 仍为 12；把 `net.szu.edu.cn` 故意解析到其他 HTTPS 服务器时，请求被证书校验拒绝。
+安装 [README](README.md) 中的构建依赖后，可在 PowerShell 运行以下命令。
 
-## 尚未验证
+```powershell
+.\.venv-build\Scripts\python.exe -B -m unittest discover -s tests -v
+```
 
-- 真实掉线时新诊断日志的内容（要等下次掉线）。
-- 网卡地址变化触发即时检测（需要插拔网线或重连 WiFi）。
-- “UU 没连上服务器就再重启一次”只在测试里模拟过。UU 在出故障时是否确实没有服务器连接，还需要实际遇到一次才能确认。
+| 测试文件 | 重点检查 |
+| --- | --- |
+| `test_recovery.py` | 短暂波动、长时间断网、认证已失效、已在线回复、外网复测、限频、拒绝与恢复 |
+| `test_guarded_routes.py`、`test_direct_network.py` | 物理网卡、DNS、网关、代理返回的虚拟地址、认证目标与证书校验 |
+| `test_uu_interlock.py`、`test_uu_generations.py` | 正在使用的连接、迟到的新连接、进程号复用、查询不全、超时与取消 |
+| `test_cache_and_instance.py` | 同时启动时保护新解压目录，测试实例用独立的临时名称通信 |
+
+## 检查打包后的界面
+
+构建后，可以用 `--ui-smoke` 在临时目录渲染六个演示页面。这个模式会跳过正常的登录和监控启动流程。请在单独的 PowerShell 窗口中执行，以免临时环境变量影响其他命令。
+
+```powershell
+$preview = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $preview | Out-Null
+$env:QT_QPA_PLATFORM = 'offscreen'
+$env:SZU_GUARDIAN_CACHE = $preview
+$env:SZU_GUARDIAN_DATA_DIR = $preview
+& .\dist\SZU-Guardian-Glass.exe --ui-smoke $preview | Out-Null
+Get-ChildItem -LiteralPath $preview -Filter '*.png'
+```
+
+模拟测试能检查何时尝试登录、何时跳过和怎样判断恢复。它无法证明校园网认证服务一定会刷新已在线的会话，也无法消除最后一次查连接到系统停止程序之间的短暂间隔。

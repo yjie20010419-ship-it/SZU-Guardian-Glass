@@ -64,20 +64,20 @@ class SrunClientTests(unittest.TestCase):
         session = Mock()
         session.headers = {}
         session.get.return_value = response(
-            '_({"error":"ok","online_ip":"172.30.10.20","add_time":1794465873,'
+            '_({"error":"ok","online_ip":"10.42.0.11","add_time":1700000000,'
             '"online_device_detail":"{\\"1\\":{\\"class_name\\":\\"Windows\\",'
-            '\\"ip\\":\\"172.30.10.20\\"},\\"2\\":{\\"class_name\\":\\"Macintosh\\",'
-            '\\"ip\\":\\"172.28.1.50\\"}}"})'
+            '\\"ip\\":\\"10.42.0.11\\"},\\"2\\":{\\"class_name\\":\\"Macintosh\\",'
+            '\\"ip\\":\\"10.41.0.12\\"}}"})'
         )
 
         status = SrunClient("user", "password", session=session).status()
 
         self.assertTrue(status.online)
-        self.assertEqual(status.online_ip, "172.30.10.20")
-        self.assertEqual(status.login_time, 1794465873)
+        self.assertEqual(status.online_ip, "10.42.0.11")
+        self.assertEqual(status.login_time, 1700000000)
         self.assertEqual(
             [(device.name, device.ip) for device in status.devices],
-            [("Macintosh", "172.28.1.50"), ("Windows", "172.30.10.20")],
+            [("Macintosh", "10.41.0.12"), ("Windows", "10.42.0.11")],
         )
 
     def test_certificate_failure_stops_before_any_credentials_are_sent(self):
@@ -101,7 +101,7 @@ class SrunClientTests(unittest.TestCase):
         session.get.side_effect = [
             response('<meta http-equiv="refresh" content="0;url=/srun_portal_pc?ac_id=1">'),
             response(
-                '_({"challenge":"abc123","client_ip":"172.30.1.2",'
+                '_({"challenge":"abc123","client_ip":"10.42.0.11",'
                 '"error":"ok","res":"ok"})'
             ),
             response('_({"error":"ok","res":"ok","st":1})'),

@@ -15,7 +15,9 @@ neither break it nor be used to run something else with elevated rights.
 
 from __future__ import annotations
 
+import csv
 import ctypes
+import ipaddress
 import os
 import subprocess
 import sys
@@ -103,6 +105,7 @@ def _run(arguments: list[str], timeout: float = 90.0) -> tuple[int, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="oem" if os.name == "nt" else None,
             errors="replace",
             timeout=timeout,
             creationflags=_CREATE_NO_WINDOW,
@@ -623,6 +626,8 @@ def _restart_service(
 def restart_uu_remote(
     progress_callback: ProgressCallback | None = None,
     sleeper: Callable[[float], None] = time.sleep,
+    *,
+    before_stop: Callable[[], bool] | None = None,
 ) -> RestartResult:
     """Stop UU Remote and start it again.  Never raises for expected failures."""
     if sys.platform != "win32":
@@ -636,6 +641,10 @@ def restart_uu_remote(
     if progress_callback:
         progress_callback("正在重启 UU 远程…")
 
+    # The automatic path revalidates after lookup, progress delivery and
+    # service queries. The manual path is separately confirmed in the UI.
+    if before_stop and (not command or not before_stop()):
+        return RestartResult(False, "操作前复核未确认空闲，保留 UU 远程", "warning")
     client_stopped = _kill_image(CLIENT_IMAGE)
     service_status, service_detail = _restart_service(service, sleeper)
 
@@ -693,8 +702,6 @@ ONLINE_POLL_SECONDS = 3.0
 
 
 def _is_external(address: str) -> bool:
-    import ipaddress
-
     host = address.rsplit(":", 1)[0].strip("[]")
     try:
         parsed = ipaddress.ip_address(host)
@@ -708,21 +715,79 @@ def _is_external(address: str) -> bool:
     return not parsed.is_private
 
 
-def _image_pids(image: str) -> set[int]:
-    code, output = _run(
-        [_system_tool("tasklist.exe"), "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"]
-    )
-    pids = set()
-    if code != 0:
-        return pids
-    for line in output.splitlines():
-        parts = [part.strip('"') for part in line.split('","')]
-        if len(parts) > 1 and parts[0].strip('"').lower() == image.lower():
-            try:
-                pids.add(int(parts[1].strip('"')))
-            except ValueError:
-                continue
-    return pids
+def _image_pids(image: str) -> set[int] | None:
+    """Only an explicit 'no tasks' response represents an empty PID set."""
+    try:
+        code, output = _run(
+            [_system_tool("tasklist.exe"), "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+            timeout=8,
+        )
+        if code or not output or "\ufffd" in output:
+            return None
+        if output.strip().casefold() in {
+            "info: no tasks are running which match the specified criteria.",
+            "信息: 没有运行的任务匹配指定标准。",
+        }:
+            return set()
+        pids = set()
+        for row in csv.reader(output.splitlines(), strict=True):
+            if (len(row) != 5 or row[0].casefold() != image.casefold()
+                    or not row[1].isascii() or not row[1].isdigit()
+                    or not row[3].isdigit() or not row[4].strip()):
+                return None
+            pid = int(row[1])
+            if not 0 < pid <= 0xFFFFFFFF or pid in pids:
+                return None
+            pids.add(pid)
+        return pids or None
+    except (OSError, subprocess.TimeoutExpired, csv.Error, ValueError):
+        return None
+
+
+def _uu_processes() -> dict[str, set[int]] | None:
+    snapshot = {}
+    known = set()
+    for image in (ONLINE_IMAGE, CLIENT_IMAGE, SERVICE_IMAGES[0], SERVICE_IMAGES[2]):
+        pids = _image_pids(image)
+        if pids is None or (image == ONLINE_IMAGE and not pids) or known.intersection(pids):
+            return None
+        known.update(pids)
+        snapshot[image] = pids
+    return snapshot
+
+
+def _endpoint(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    host, port = value.rsplit(":", 1)
+    if not port.isdigit() or not 0 <= int(port) <= 65535:
+        raise ValueError("invalid port")
+    return ipaddress.ip_address(host.strip("[]"))
+
+
+def _socket_rows(output: str) -> list[list[str]] | None:
+    """A truncated row, including a missing PID, may hide a live session."""
+    if not output or "\ufffd" in output:
+        return None
+    rows = []
+    for raw in output.splitlines():
+        fields = raw.split()
+        if not fields or raw.strip() in ("活动连接", "Active Connections"):
+            continue
+        if fields[0] in ("Proto", "协议") and fields[-1] == "PID":
+            continue
+        tcp = fields[0] == "TCP"
+        if ((not tcp and fields[0] != "UDP") or len(fields) != (5 if tcp else 4)
+                or not fields[-1].isascii() or not fields[-1].isdigit()):
+            return None
+        try:
+            if int(fields[-1]) > 0xFFFFFFFF:
+                return None
+            _endpoint(fields[1])
+            if tcp or fields[2] != "*:*":
+                _endpoint(fields[2])
+        except ValueError:
+            return None
+        rows.append(fields)
+    return rows or None
 
 
 def parse_established(netstat_output: str, pids: set[int]) -> int:
@@ -747,9 +812,214 @@ def online_connections() -> int | None:
     if not pids:
         return None
     code, output = _run([_system_tool("netstat.exe"), "-ano", "-p", "TCP"])
-    if code != 0:
+    if code != 0 or _socket_rows(output) is None:
         return None
     return parse_established(output, pids)
+
+
+_Processes = dict[str, set[int]]
+_Generations = frozenset[tuple[str, int, int]]
+_MAX_INVENTORY_AGE = 3.0
+_FINAL_SOCKET_BUDGET = 0.5
+
+
+def _uu_generations(processes: _Processes) -> _Generations | None:
+    """Confirm image membership and PID lifetimes without opening UU services.
+
+    The Windows SystemBasicProcessInformation snapshot has a unique sequence
+    number for each process, including elevated services. Unsupported systems
+    or an incomplete snapshot cannot authorize an automatic restart.
+    """
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes as w
+
+    class BasicProcess(ctypes.Structure):
+        # SYSTEM_BASICPROCESS_INFORMATION with inline UNICODE_STRING fields.
+        _fields_ = [
+            ("next", w.ULONG), ("pid", w.HANDLE), ("parent", w.HANDLE),
+            ("sequence", ctypes.c_uint64), ("length", w.USHORT),
+            ("maximum", w.USHORT), ("name", ctypes.c_void_p),
+        ]
+
+    try:
+        query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+        query.argtypes = [w.ULONG, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+        query.restype = w.ULONG
+        data = ctypes.create_string_buffer(1024 * 1024)
+        used = w.ULONG()
+        if (query(252, data, len(data), ctypes.byref(used)) != 0
+                or not 0 < used.value <= len(data)):
+            return None
+        names = {image.casefold(): image for image in processes}
+        sizes = {2 * len(image) for image in names}
+        expected = {(image, pid) for image, pids in processes.items() for pid in pids}
+        result = set()
+        offset = 0
+        while True:
+            header_end = offset + ctypes.sizeof(BasicProcess)
+            if header_end > used.value:
+                return None
+            row = BasicProcess.from_buffer(data, offset)
+            end = offset + row.next if row.next else used.value
+            if (end < header_end or end > used.value or row.length % 2
+                    or row.length > row.maximum):
+                return None
+            if row.length:
+                start = (row.name or 0) - ctypes.addressof(data)
+                if not header_end <= start <= end - row.length:
+                    return None
+                if row.length in sizes:
+                    name = data[start:start + row.length].decode("utf-16-le").casefold()
+                    if name in names:
+                        key = (names[name], row.pid)
+                        if key not in expected or not row.sequence:
+                            return None
+                        expected.remove(key)
+                        result.add((*key, row.sequence))
+            if not row.next:
+                break
+            offset = end
+        return frozenset(result) if result and not expected else None
+    except (AttributeError, OSError, ctypes.ArgumentError, ValueError):
+        return None
+
+
+def _connection_state(processes: _Processes, timeout: float) -> int | None:
+    """A complete socket table for the already identified processes."""
+    code, output = _run([_system_tool("netstat.exe"), "-ano"], timeout=timeout)
+    rows = _socket_rows(output) if code == 0 else None
+    if not rows:
+        return None
+    pids = set().union(*processes.values())
+    seen = set()
+    uncertain = False
+    for fields in rows:
+        pid = int(fields[-1])
+        if pid not in pids:
+            continue
+        seen.add(pid)
+        if fields[0] == "TCP":
+            if fields[3] in ("LISTENING", "TIME_WAIT", "CLOSE_WAIT", "CLOSED"):
+                continue
+            endpoint = fields[2]
+        else:
+            if fields[2] != "*:*" and not _endpoint(fields[2]).is_loopback:
+                return 1  # a UDP stream with a known remote endpoint
+            endpoint = fields[1]
+        address = _endpoint(endpoint)
+        if not address.is_loopback:
+            if fields[0] == "TCP" and fields[3] == "ESTABLISHED":
+                return 1
+            uncertain = True
+    return 0 if processes[ONLINE_IMAGE] <= seen and not uncertain else None
+
+
+def _verified_probe() -> tuple[int | None, _Processes | None]:
+    """Bracket each ordinary sample with independent process inventories."""
+    try:
+        processes = _uu_processes()
+        if processes is not None:
+            start = time.monotonic()
+            state = _connection_state(processes, timeout=10)
+            if (state is not None and processes == _uu_processes()
+                    and 0 <= time.monotonic() - start <= _MAX_INVENTORY_AGE):
+                return state, processes
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return None, None
+
+
+def automatic_restart_probe() -> int | None:
+    """Zero requires a known server, no live remote TCP and no ambiguous UDP."""
+    return _verified_probe()[0]
+
+
+def _final_idle(
+    processes: _Processes, generations: _Generations, cancelled: Callable[[], bool],
+) -> bool:
+    """Last sample before stop. No tasklist, launch lookup or HTTP after it."""
+    try:
+        start = time.monotonic()
+        if (not generations or cancelled() or _uu_generations(processes) != generations
+                or not 0 <= time.monotonic() - start < _FINAL_SOCKET_BUDGET):
+            return False
+        # tasklist can take several seconds. Read the sockets again *after*
+        # all four lookups, then use only the fast kernel identity snapshot,
+        # cancellation / adapter check and the clock. This is not atomic.
+        return (
+            _connection_state(processes, timeout=_FINAL_SOCKET_BUDGET) == 0
+            and _uu_generations(processes) == generations
+            and not cancelled()
+            and 0 <= time.monotonic() - start <= _FINAL_SOCKET_BUDGET
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+
+
+def recover_if_offline(
+    progress: ProgressCallback,
+    *,
+    cancelled: Callable[[], bool] = lambda: False,
+    network_ready: Callable[[], bool] = lambda: True,
+    sleeper: Callable[[float], None] = time.sleep,
+    probe: Callable[[], int | None] | None = None,
+    restarter: Callable[..., RestartResult] | None = None,
+    waiter: Callable[..., int | None] | None = None,
+) -> RestartResult:
+    """Automatic path only. Manual restarts retain explicit user confirmation."""
+    waiter = waiter or wait_until_online
+    processes = None
+    generations = None
+
+    def sample() -> int | None:
+        nonlocal processes, generations
+        if probe is not None:
+            return probe()
+        count, current = _verified_probe()
+        if count != 0 or not current:
+            return count
+        identity = _uu_generations(current)
+        if not identity or (generations is not None and identity != generations):
+            return None
+        processes, generations = current, identity
+        return 0
+
+    def still_idle() -> bool:
+        # Checking for cancellation on both sides also covers a notification
+        # delivered while tasklist/netstat is executing.
+        return not cancelled() and sample() == 0 and not cancelled()
+
+    def before_stop() -> bool:
+        # The final network recheck and all slow process lookups finish
+        # before the time-bounded, generation-checked connection sample.
+        return (
+            still_idle() and processes is not None and generations is not None
+            and network_ready() and _final_idle(processes, generations, cancelled)
+        )
+
+    for delay in (0, 10, 10):
+        if delay:
+            sleeper(delay)
+        if cancelled():
+            return RestartResult(False, "监控或网络已变化，未重启 UU 远程", "warning")
+        count = sample()
+        if count:
+            return RestartResult(True, "UU 远程已有连接，保留当前进程，未重启")
+        if count is None:
+            return RestartResult(False, "不能排除正在使用的远程连接，未重启 UU 远程", "warning")
+    if (cancelled() or not find_launch_command() or cancelled()
+            or not network_ready() or not still_idle()):
+        return RestartResult(False, "无法确认可安全启动，未重启 UU 远程", "warning")
+    if restarter is None:
+        result = restart_uu_remote(progress, sleeper, before_stop=before_stop)
+    else:
+        result = restarter(progress, sleeper)
+    if not result.success:
+        return RestartResult(False, "UU 远程重启未完成，已停止自动操作", "warning")
+    if waiter(sleeper):
+        return RestartResult(True, "UU 远程已重启并确认上线")
+    return RestartResult(False, "未确认 UU 远程上线，本轮不重复重启", "warning")
 
 
 def wait_until_online(

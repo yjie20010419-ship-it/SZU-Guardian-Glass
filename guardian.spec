@@ -8,8 +8,27 @@
 # quicker to unpack at every start.
 
 import os
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable,
+    VarFileInfo, VarStruct, VSVersionInfo,
+)
+from szu_guardian import __version__
 
 PROJECT = os.path.abspath(SPECPATH)
+numeric_version = (*map(int, __version__.split("-")[0].split(".")), 0)
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=numeric_version, prodvers=numeric_version),
+    kids=[
+        StringFileInfo([StringTable("080404b0", [
+            StringStruct("FileDescription", "校园网守护 · Glass"),
+            StringStruct("ProductName", "SZU-Guardian-Glass"),
+            StringStruct("OriginalFilename", "SZU-Guardian-Glass.exe"),
+            StringStruct("FileVersion", __version__),
+            StringStruct("ProductVersion", __version__),
+        ])]),
+        VarFileInfo([VarStruct("Translation", [2052, 1200])]),
+    ],
+)
 
 
 def _norm(name):
@@ -66,6 +85,7 @@ exe = EXE(
     a.datas,
     [],
     name="SZU-Guardian-Glass",
+    version=version_info,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

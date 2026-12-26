@@ -130,7 +130,7 @@ class GuardianApp:
     TRAY_COLORS = {'online': '#2FA866', 'offline': '#D2483A', 'busy': '#E3A23B', 'stopped': '#8C97A8'}
     UU_REFRESH_MS = 120_000
 
-    def __init__(self, store: ConfigStore, launched_by_autostart: bool=False, *, preview: bool=False):
+    def __init__(self, store: ConfigStore, launched_by_autostart: bool=False, *, preview: bool=False, handover: bool=False):
         self.qt = QApplication.instance() or QApplication(sys.argv[:1])
         self.qt.setStyle('Fusion')
         self.qt.setLibraryPaths(self.qt.libraryPaths())
@@ -149,7 +149,14 @@ class GuardianApp:
         self.saved_color = self.theme_store.load()
         self.current_color = self.saved_color
         self.events = queue.Queue()
-        self.monitor = MonitorController(self.events.put, uu_restarter=uu_remote.restart_and_verify)
+        self.monitor = MonitorController(
+            self.events.put,
+            uu_restarter=lambda progress: uu_remote.recover_if_offline(
+                progress, cancelled=self.monitor.uu_cancelled,
+                network_ready=self.monitor.uu_network_ready,
+            ),
+            observe_only_seconds=120 if handover else 0,
+        )
         self.data_dir = store.path.parent
         # Preview/tests keep everything inside their temporary data folder.
         legacy_logs = legacy_log_directory(self.data_dir if preview else None)
@@ -205,7 +212,9 @@ class GuardianApp:
         self.log_entries.extend(self.local_log.read_day(limit=self.LOG_VIEW_LIMIT))
         last_entry = self._last_log_time()
         unclean = run_marker.begin(self.data_dir)
-        self._append_log('程序已启动')
+        self._append_log(f'程序已启动（v{__version__}）')
+        if handover:
+            self._append_log('更新后前 120 秒仅检测，不提交登录或重启 UU 远程')
         if unclean:
             self._append_log(run_marker.unclean_message(last_entry), 'warning')
         if not preview and inside_job():
@@ -750,10 +759,21 @@ class GuardianApp:
             self.countdown.setText('正在请求立即检测…')
             self._append_log('已请求立即检测')
         elif self._save_settings(quiet=True):
-            self.active_interval = self.config.interval_minutes
-            self.monitor.start(self.config)
-            self._set_running_buttons(True)
-            self._append_log(f'开始监控，间隔 {self.active_interval} 分钟')
+            self._start_saved()
+
+    def _start_saved(self) -> None:
+        # Startup must not re-encrypt configuration or rewrite the Run key.
+        if self.preview or self.is_exiting or self.monitor.running:
+            return
+        try:
+            self.config.validate()
+        except ValueError:
+            self._append_log('启动配置不完整，请检查设置', 'warning')
+            return
+        self.active_interval = self.config.interval_minutes
+        self.monitor.start(self.config)
+        self._set_running_buttons(True)
+        self._append_log(f'开始监控，间隔 {self.active_interval} 分钟')
 
     def _stop_monitoring(self) -> None:
         if not self.monitor.running:
@@ -877,7 +897,7 @@ class GuardianApp:
             return
         self.last_network_trigger = now
         self._append_log('检测到网卡地址变化，立即检测')
-        self.monitor.check_now()
+        self.monitor.network_changed()
         self.next_check = None
 
     def _poll(self) -> None:
@@ -1019,7 +1039,7 @@ class GuardianApp:
 
     def _initial_start(self) -> None:
         if (self.launched_by_autostart or self.config.start_on_launch) and self.config.username and self.config.password:
-            self._check_now()
+            self._start_saved()
         if self.launched_by_autostart and self.tray.isVisible():
             self.window.hide()
 

@@ -28,6 +28,7 @@ def parse_args() -> argparse.Namespace:
         help="由 Windows 开机启动项调用；窗口将最小化并自动开始监控",
     )
     parser.add_argument("--ui-smoke", metavar="DIRECTORY", help=argparse.SUPPRESS)
+    parser.add_argument("--handover", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -48,6 +49,8 @@ def main() -> int:
     guard = SingleInstance()
     if guard.notify_existing(MESSAGE_AUTOSTART if args.autostart else MESSAGE_SHOW):
         return 0  # Already running: the existing window was brought forward.
+    if not guard.claim_startup():
+        return 0
 
     startup_notes = []
     try:
@@ -71,8 +74,10 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         startup_notes.append(f"配置文件夹检查失败：{exc}")
 
-    app = GuardianApp(ConfigStore(), launched_by_autostart=args.autostart)
-    guard.listen(lambda message: app.handle_instance_message(message))
+    app = GuardianApp(ConfigStore(), launched_by_autostart=args.autostart, handover=args.handover)
+    if not guard.listen(lambda message: app.handle_instance_message(message)):
+        app.exit_application()
+        return 1
     for note in startup_notes:
         app.note(note)
     app.run()

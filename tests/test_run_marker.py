@@ -7,6 +7,11 @@ from szu_guardian import run_marker
 from szu_guardian.outage_stats import compute_day
 
 
+# Fixed synthetic dates exercise the same-day and previous-day formats.
+NOW = dt.datetime(2000, 1, 2, 12)
+LAST = NOW - dt.timedelta(hours=7, minutes=8)
+
+
 class RunMarkerTests(unittest.TestCase):
 
     def test_clean_exit_is_not_reported(self):
@@ -24,19 +29,16 @@ class RunMarkerTests(unittest.TestCase):
             self.assertTrue(run_marker.begin(folder))
 
     def test_message_states_the_unguarded_gap(self):
-        last = dt.datetime(2026, 11, 13, 3, 54)
-        now = dt.datetime(2026, 11, 13, 11, 2)
-        text = run_marker.unclean_message(last, now)
+        text = run_marker.unclean_message(LAST, NOW)
         self.assertIn('没有正常退出', text)
-        self.assertIn('03:54', text)
+        self.assertIn('04:52', text)
         self.assertIn('7 小时 8 分钟', text)
-        self.assertIn('11-12 23:50', run_marker.unclean_message(dt.datetime(2026, 11, 12, 23, 50), now))
-        self.assertNotIn('记录在', run_marker.unclean_message(None, now))
+        self.assertIn('01-01 12:00', run_marker.unclean_message(NOW - dt.timedelta(days=1), NOW))
+        self.assertNotIn('记录在', run_marker.unclean_message(None, NOW))
 
     def test_notice_is_not_counted_as_a_network_outage(self):
-        now = dt.datetime(2026, 11, 13, 11, 2)
-        line = run_marker.unclean_message(dt.datetime(2026, 11, 13, 3, 54), now)
-        stats = compute_day(now.date(), [(now, 'WARNING', line)])
+        line = run_marker.unclean_message(LAST, NOW)
+        stats = compute_day(NOW.date(), [(NOW, 'WARNING', line)])
         self.assertEqual(stats.count, 0)
 
     def test_unwritable_folder_does_not_raise(self):

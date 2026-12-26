@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import ipaddress
-import random
+import secrets
 import socket
 import struct
 import sys
@@ -31,7 +31,9 @@ DIRECT_DNS_SERVERS = (
 _WINDOWS_NO_ERROR = 0
 _WINDOWS_ERROR_BUFFER_OVERFLOW = 111
 _WINDOWS_IF_OPER_STATUS_UP = 1
-_WINDOWS_GAA_FLAGS = 0x0002 | 0x0004  # Skip anycast and multicast addresses.
+_WINDOWS_GAA_FLAGS = 0x0002 | 0x0004 | 0x0080  # Skip any/multicast, include gateways.
+_IP_UNICAST_IF = 31  # Windows ws2ipdef.h, not exposed in Python 3.14.
+_LAN = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
 class DirectNetworkError(ConnectionError):
@@ -42,6 +44,20 @@ class DirectNetworkError(ConnectionError):
 class AdapterDnsConfig:
     source_ip: str
     dns_servers: tuple[str, ...]
+    if_index: int = 0
+    gateway: str = ""
+    hardware: bool = False
+
+    @property
+    def usable(self) -> bool:
+        return (
+            self.hardware and self.if_index > 0
+            and _valid_source_ipv4(self.source_ip)
+            and _valid_source_ipv4(self.gateway)
+            and self.source_ip != self.gateway
+            and bool(self.dns_servers)
+            and all(_valid_dns_ipv4(ip) for ip in self.dns_servers)
+        )
 
 
 def _valid_source_ipv4(address: str) -> bool:
@@ -49,13 +65,7 @@ def _valid_source_ipv4(address: str) -> bool:
         parsed = ipaddress.ip_address(address)
     except ValueError:
         return False
-    return (
-        parsed.version == 4
-        and parsed.is_private
-        and not parsed.is_loopback
-        and not parsed.is_link_local
-        and parsed not in FAKE_IP_NETWORK
-    )
+    return any(parsed in block for block in _LAN)
 
 
 def _valid_dns_ipv4(address: str) -> bool:
@@ -75,6 +85,55 @@ def _valid_dns_ipv4(address: str) -> bool:
 
 def _merge_dns_servers(*groups: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(server for group in groups for server in group))
+
+
+def _hardware_interface(index: int) -> bool:
+    """Windows MIB_IF_ROW2.HardwareInterface distinguishes TAP from Ethernet."""
+    from ctypes import wintypes as w
+
+    class Row(ctypes.Structure):
+        # MIB_IF_ROW2 through InterfaceAndOperStatusFlags, plus room for
+        # the trailing status fields and counters written by GetIfEntry2.
+        _fields_ = [
+            ("Luid", ctypes.c_ulonglong), ("Index", w.ULONG),
+            ("Guid", w.BYTE * 16), ("Alias", w.WCHAR * 257),
+            ("Description", w.WCHAR * 257), ("AddressLength", w.ULONG),
+            ("PhysicalAddress", w.BYTE * 32), ("PermanentAddress", w.BYTE * 32),
+            ("Mtu", w.ULONG), ("Type", w.ULONG), ("Tunnel", w.ULONG),
+            ("Media", w.ULONG), ("PhysicalMedium", w.ULONG),
+            ("Access", w.ULONG), ("Direction", w.ULONG), ("Flags", w.BYTE),
+            ("Rest", w.BYTE * 512),
+        ]
+
+    get = ctypes.WinDLL("iphlpapi").GetIfEntry2
+    get.argtypes = [ctypes.POINTER(Row)]
+    get.restype = w.ULONG
+    row = Row(Index=index)
+    return (
+        get(ctypes.byref(row)) == 0 and row.Type in (6, 71)
+        and bool(row.Flags & 1) and not row.Flags & 0xFA
+    )
+
+
+def gateway_reachable(adapter: AdapterDnsConfig) -> bool:
+    """Resolve only this adapter's configured next hop. No ICMP dependency."""
+    if sys.platform != "win32" or not adapter.usable:
+        return False
+    from ctypes import wintypes as w
+
+    arp = ctypes.WinDLL("iphlpapi").SendARP
+    arp.argtypes = [w.ULONG, w.ULONG, ctypes.c_void_p, ctypes.POINTER(w.ULONG)]
+    arp.restype = w.ULONG
+    hardware = (w.ULONG * 2)()
+    size = w.ULONG(ctypes.sizeof(hardware))
+    target, source = (
+        int.from_bytes(socket.inet_aton(ip), "little")
+        for ip in (adapter.gateway, adapter.source_ip)
+    )
+    return (
+        arp(target, source, hardware, ctypes.byref(size)) == 0
+        and size.value >= 6 and any(hardware)
+    )
 
 
 def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
@@ -128,6 +187,14 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
         ("Mtu", wintypes.DWORD),
         ("IfType", wintypes.DWORD),
         ("OperStatus", ctypes.c_int),
+        ("Ipv6IfIndex", wintypes.DWORD),
+        ("ZoneIndices", wintypes.DWORD * 16),
+        ("FirstPrefix", ctypes.c_void_p),
+        ("TransmitLinkSpeed", ctypes.c_ulonglong),
+        ("ReceiveLinkSpeed", ctypes.c_ulonglong),
+        ("FirstWinsServerAddress", ctypes.c_void_p),
+        # IP_ADAPTER_GATEWAY_ADDRESS_LH has the same address-list prefix.
+        ("FirstGatewayAddress", ctypes.POINTER(AdapterDnsServerAddress)),
     ]
 
     def ipv4_from_socket_address(value: SocketAddress) -> str | None:
@@ -170,7 +237,18 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
     adapter = addresses
     while adapter:
         current = adapter.contents
-        if current.OperStatus == _WINDOWS_IF_OPER_STATUS_UP:
+        if (current.OperStatus == _WINDOWS_IF_OPER_STATUS_UP
+                and current.IfType in (6, 71)
+                and current.Length >= ctypes.sizeof(AdapterAddresses)
+                and _hardware_interface(current.IfIndex)):
+            gateway = ""
+            gateway_node = current.FirstGatewayAddress
+            while gateway_node:
+                address = ipv4_from_socket_address(gateway_node.contents.Address)
+                if address and _valid_source_ipv4(address):
+                    gateway = address
+                    break
+                gateway_node = gateway_node.contents.Next
             dns_servers: list[str] = []
             dns_address = current.FirstDnsServerAddress
             while dns_address:
@@ -187,6 +265,9 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
                         AdapterDnsConfig(
                             source_ip=address,
                             dns_servers=tuple(dict.fromkeys(dns_servers)),
+                            if_index=current.IfIndex,
+                            gateway=gateway,
+                            hardware=True,
                         )
                     )
                 unicast_address = unicast_address.contents.Next
@@ -198,7 +279,7 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
             not bool(config.dns_servers),
         )
     )
-    return configs
+    return [config for config in configs if config.usable]
 
 
 def _skip_dns_name(packet: bytes, offset: int) -> int:
@@ -217,8 +298,10 @@ def query_a_record(
     dns_server: str,
     source_ip: str,
     timeout: float = 2.0,
+    *,
+    if_index: int = 0,
 ) -> list[str]:
-    transaction_id = random.randint(0, 0xFFFF)
+    transaction_id = secrets.randbits(16)
     labels = hostname.rstrip(".").split(".")
     question_name = b"".join(
         bytes((len(label.encode("idna")),)) + label.encode("idna")
@@ -233,26 +316,28 @@ def query_a_record(
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.settimeout(timeout)
+        if if_index:
+            sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", if_index))
         sock.bind((source_ip, 0))
-        sock.sendto(packet, (dns_server, 53))
-        response, _ = sock.recvfrom(4096)
+        sock.connect((dns_server, 53))
+        sock.send(packet)
+        response = sock.recv(4096)
     finally:
         sock.close()
 
     if len(response) < 12:
         raise DirectNetworkError("直连 DNS 响应过短")
-    response_id, flags, question_count, answer_count, authority_count, extra_count = (
+    response_id, flags, question_count, answer_count, _, _ = (
         struct.unpack("!HHHHHH", response[:12])
     )
-    if response_id != transaction_id or flags & 0x000F:
+    if (response_id != transaction_id or flags & 0xFA0F != 0x8000
+            or question_count != 1 or response[12:len(packet)].lower() != packet[12:].lower()):
         raise DirectNetworkError("直连 DNS 查询失败")
 
-    offset = 12
-    for _ in range(question_count):
-        offset = _skip_dns_name(response, offset) + 4
+    offset = len(packet)
 
     addresses: list[str] = []
-    for _ in range(answer_count + authority_count + extra_count):
+    for _ in range(answer_count):  # Never use unrelated NS/glue addresses.
         offset = _skip_dns_name(response, offset)
         if offset + 10 > len(response):
             break
@@ -262,10 +347,11 @@ def query_a_record(
         offset += 10
         value = response[offset : offset + length]
         offset += length
-        if record_type == 1 and record_class == 1 and length == 4:
+        if record_type == 1 and record_class == 1 and length == len(value) == 4:
             address = socket.inet_ntoa(value)
-            if ipaddress.ip_address(address) not in FAKE_IP_NETWORK:
-                addresses.append(address)
+            if not _valid_dns_ipv4(address):
+                raise DirectNetworkError("直连 DNS 返回虚拟或无效地址")
+            addresses.append(address)
     return list(dict.fromkeys(addresses))
 
 
@@ -332,9 +418,10 @@ class SourceAddressAdapter(HTTPAdapter):
     """Bind every connection to the campus adapter's address and, when a
     resolver is given, resolve names with the campus DNS servers."""
 
-    def __init__(self, source_ip: str, resolver: Resolver | None = None, *args, **kwargs):
+    def __init__(self, source_ip: str, resolver: Resolver | None = None, *args, if_index: int = 0, **kwargs):
         self.source_ip = source_ip
         self.resolver = resolver
+        self.if_index = if_index
         super().__init__(*args, **kwargs)
 
     def init_poolmanager(
@@ -345,6 +432,11 @@ class SourceAddressAdapter(HTTPAdapter):
         **pool_kwargs,
     ) -> None:
         pool_kwargs["source_address"] = (self.source_ip, 0)
+        if self.if_index:
+            pool_kwargs["socket_options"] = [
+                *HTTPConnection.default_socket_options,
+                (socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", self.if_index)),
+            ]
         self.poolmanager = PoolManager(
             num_pools=connections,
             maxsize=maxsize,
@@ -365,11 +457,13 @@ class SourceAddressAdapter(HTTPAdapter):
             self.poolmanager.pool_classes_by_scheme = {"http": http_pool, "https": https_pool}
 
 
-def create_bound_session(source_ip: str, resolver: Resolver | None = None) -> requests.Session:
+def create_bound_session(
+    source_ip: str, resolver: Resolver | None = None, *, if_index: int = 0
+) -> requests.Session:
     session = requests.Session()
     session.trust_env = False
-    session.mount("http://", SourceAddressAdapter(source_ip, resolver))
-    session.mount("https://", SourceAddressAdapter(source_ip, resolver))
+    session.mount("http://", SourceAddressAdapter(source_ip, resolver, if_index=if_index))
+    session.mount("https://", SourceAddressAdapter(source_ip, resolver, if_index=if_index))
     return session
 
 
@@ -377,6 +471,7 @@ def create_bound_session(source_ip: str, resolver: Resolver | None = None) -> re
 class DirectRoute:
     source_ip: str
     dns_servers: tuple[str, ...] = DIRECT_DNS_SERVERS
+    adapter: AdapterDnsConfig | None = None
     _cache: dict[str, list[str]] = field(default_factory=dict)
     # When each cached name was resolved; entries expire after CACHE_SECONDS
     # so a changed server address is picked up without waiting for a failure.
@@ -389,35 +484,34 @@ class DirectRoute:
         except OSError:
             adapter_configs = []
 
-        if adapter_configs:
-            routes = [
-                cls(
-                    config.source_ip,
-                    _merge_dns_servers(config.dns_servers, DIRECT_DNS_SERVERS),
-                )
-                for config in adapter_configs
-            ]
-        else:
-            routes = [cls(source_ip) for source_ip in local_ipv4_candidates()]
+        routes = [
+            cls(config.source_ip, config.dns_servers, config)
+            for config in adapter_configs if config.usable
+        ]
 
         if not routes:
             raise DirectNetworkError(
                 "未找到校园网物理网卡；请确认已连接校园有线网络或 SZU_WLAN"
             )
 
+        fallback = None
         for route in routes:
             try:
-                route.resolve("net.szu.edu.cn")
-                return route
+                addresses = route.resolve("net.szu.edu.cn")
+                if _valid_source_ipv4(addresses[0]):
+                    return route
+                fallback = fallback or route  # probes only, never campus recovery
             except DirectNetworkError:
                 continue
+        if fallback is not None:
+            return fallback
         raise DirectNetworkError(
             "无法通过物理网卡进行直连 DNS 查询；请检查校园网连接"
         )
 
-    def resolve(self, hostname: str) -> list[str]:
+    def resolve(self, hostname: str, *, fresh: bool = False) -> list[str]:
         cached = self._cache.get(hostname)
-        if cached is not None:
+        if cached is not None and not fresh:
             # Entries seeded without a timestamp are treated as fresh.
             cached_at = self._cached_at.setdefault(hostname, time.monotonic())
             if time.monotonic() - cached_at < CACHE_SECONDS:
@@ -425,14 +519,20 @@ class DirectRoute:
         errors: list[str] = []
         for server in self.dns_servers:
             try:
-                addresses = query_a_record(hostname, server, self.source_ip)
+                options = {"if_index": self.adapter.if_index} if self.adapter else {}
+                addresses = query_a_record(hostname, server, self.source_ip, **options)
                 if addresses:
+                    if hostname != "net.szu.edu.cn" and not all(
+                        ipaddress.ip_address(ip).is_global and _valid_dns_ipv4(ip)
+                        for ip in addresses
+                    ):
+                        raise DirectNetworkError("外网检测域名未解析为公网地址")
                     self._cache[hostname] = addresses
                     self._cached_at[hostname] = time.monotonic()
                     return addresses
             except (OSError, DirectNetworkError) as exc:
                 errors.append(type(exc).__name__)
-        if cached is not None:
+        if cached is not None and not fresh:
             # Keep using the old address if a refresh fails; the probes will
             # report a real outage on their own.
             self._cached_at[hostname] = time.monotonic()
@@ -440,10 +540,45 @@ class DirectRoute:
         detail = "/".join(errors) or "无 A 记录"
         raise DirectNetworkError(f"无法直连解析 {hostname}（{detail}）")
 
+    def validate_campus(self, probe_hosts: tuple[str, ...] = ()) -> None:
+        """Require current hardware, a local gateway and fresh, adapter-only DNS.
+
+        Private addressing is only corroboration. The caller must also verify
+        SRun via TLS and, for an active session, the device and account.
+        """
+        if not self.current():
+            raise DirectNetworkError("物理网卡、地址或网关已变化")
+        if not gateway_reachable(self.adapter):
+            raise DirectNetworkError("物理网卡默认网关不可达")
+        portal = "net.szu.edu.cn"
+        previous = self.resolve(portal)[0]
+        fresh_addresses = self.resolve(portal, fresh=True)
+        if previous not in fresh_addresses or not all(map(_valid_source_ipv4, fresh_addresses)):
+            raise DirectNetworkError("校园认证域名解析不在校内或已变化")
+        destinations = set()
+        for name in probe_hosts:
+            addresses = self.resolve(name, fresh=True)
+            if any(not ipaddress.ip_address(ip).is_global or not _valid_dns_ipv4(ip)
+                   for ip in addresses):
+                raise DirectNetworkError("检测域名解析为虚拟或内网地址")
+            destinations.add(addresses[0])
+        if probe_hosts and len(destinations) != len(probe_hosts):
+            raise DirectNetworkError("多个检测域名解析至相同地址，可能受到代理干扰")
+
+    def current(self) -> bool:
+        return bool(
+            self.adapter and self.adapter.usable and self.adapter.source_ip == self.source_ip
+            and self.dns_servers == self.adapter.dns_servers
+            and self.adapter in windows_adapter_dns_configs()
+        )
+
     def session(self) -> requests.Session:
         """Session bound to the campus adapter that resolves names with the
         campus DNS; URLs keep their real hostnames, so TLS is verified."""
-        return create_bound_session(self.source_ip, lambda host: self.resolve(host)[0])
+        return create_bound_session(
+            self.source_ip, lambda host: self.resolve(host)[0],
+            if_index=self.adapter.if_index if self.adapter else 0,
+        )
 
     def rewrite_url(self, url: str) -> tuple[str, str]:
         parsed = urlsplit(url)

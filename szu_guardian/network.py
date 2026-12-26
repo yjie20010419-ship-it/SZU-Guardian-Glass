@@ -5,17 +5,19 @@ import re
 import time
 from dataclasses import dataclass, replace
 from typing import Callable
+from urllib.parse import urlsplit
 
 import requests
 
-from .direct_network import DirectRoute
+from .direct_network import DirectNetworkError, DirectRoute
 from .models import (
     AppConfig,
     ZONE_AUTO,
     ZONE_DORMITORY,
     ZONE_OFFICE,
 )
-from .srun import SrunClient, SrunStatus
+from .recovery import Recovery
+from .srun import LoginRefused, SrunClient, SrunStatus, UnsafeLogin, login_reply
 
 
 DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
@@ -48,6 +50,13 @@ PROBES = (
     Probe("vivo", "http://wifi.vivo.com.cn/generate_204", 204),
 )
 PROBES_REQUIRED = 2
+PROBE_HOSTS = tuple(urlsplit(probe.url).hostname for probe in PROBES)
+# An HTTP-only block is not a general outage. Both of these same hosts
+# also return 204 over certificate-verified HTTPS on the deployed network.
+HTTPS_PROBES = tuple(
+    replace(probe, url=probe.url.replace("http://", "https://", 1))
+    for probe in PROBES[1:]
+)
 
 HEADERS = {
     "User-Agent": (
@@ -66,12 +75,13 @@ class ConnectionResult:
     latency_ms: int | None = None
     # True when this check had to log in again to bring the network back.
     reconnected: bool = False
-    # True whenever a login was sent, successful or not.  UU Remote is
-    # restarted once the network is back after any re-login, never after an
-    # outage the login was not involved in.
+    # A login was attempted. Explicit refusals must not trigger UU recovery.
     login_attempted: bool = False
     # Diagnostic lines (server status, online devices) for the local log.
     notes: tuple[str, ...] = ()
+    all_unreachable: bool = False
+    dormitory_portal: bool = False
+    check_uu: bool = True
 
 
 def _format_time(timestamp: int | None) -> str:
@@ -81,13 +91,9 @@ def _format_time(timestamp: int | None) -> str:
 
 
 def describe_devices(status: SrunStatus) -> str:
-    items = []
-    for device in status.devices:
-        label = f"{device.name} {device.ip}".strip()
-        if device.ip and device.ip == status.online_ip:
-            label += "（本机）"
-        items.append(label)
-    text = f"账号在线设备 {len(status.devices)} 台：" + "、".join(items)
+    # Neither IPs nor arbitrary device names from a server belong in the log.
+    own = sum(bool(device.ip) and device.ip == status.online_ip for device in status.devices)
+    text = f"账号在线设备 {len(status.devices)} 台，当前地址匹配 {own} 台"
     login_time = _format_time(status.login_time)
     if login_time:
         text += f"；本机本次登录于 {login_time}"
@@ -121,6 +127,8 @@ class NetworkClient:
         portal_session: requests.Session | None = None,
         sleeper: Callable[[float], None] = time.sleep,
         verify_delays: tuple[float, ...] = (2.0, 4.0, 8.0),
+        recovery: Recovery | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
     ):
         self.session = session or _new_direct_session()
         self.portal_session = portal_session or (
@@ -131,17 +139,39 @@ class NetworkClient:
             active_session.headers.update(HEADERS)
         self.sleeper = sleeper
         self.verify_delays = verify_delays
+        self.recovery = recovery or Recovery()
+        self.cancelled = cancelled
+        self._submitted = False
         self._allow_direct_setup = session is None and portal_session is None
         self.direct_route: DirectRoute | None = None
         self._last_device_summary: str | None = None
 
     def _configure_direct(self, enabled: bool) -> None:
-        if not enabled or not self._allow_direct_setup or self.direct_route:
+        if not self._allow_direct_setup:
             return
-        route = DirectRoute.discover()
-        self.direct_route = route
-        self.session = route.session()
-        self.portal_session = route.session()
+        if not enabled:
+            if self.direct_route:
+                self.session.close()
+                self.portal_session.close()
+                self.direct_route = None
+                self.session = _new_direct_session()
+                self.portal_session = _new_direct_session()
+            return
+        if self.direct_route:
+            if self.direct_route.current():
+                return
+            self.recovery.reset_evidence()
+            self.direct_route = None
+        self.direct_route = DirectRoute.discover()
+        self._fresh_sessions()
+
+    def _fresh_sessions(self) -> None:
+        if not self.direct_route or not self._allow_direct_setup:
+            return
+        self.session.close()
+        self.portal_session.close()
+        self.session = self.direct_route.session()
+        self.portal_session = self.direct_route.session()
         self.session.headers.update(HEADERS)
         self.portal_session.headers.update(HEADERS)
 
@@ -153,29 +183,55 @@ class NetworkClient:
     def check_connection(self) -> ConnectionResult:
         started = time.perf_counter()
         errors: list[str] = []
-        passed = 0
-        for index, probe in enumerate(PROBES):
+        passed: set[str] = set()
+        unreachable = 0
+        dormitory_portal = False
+        for probe in (*PROBES, *HTTPS_PROBES):
+            if probe.name in passed:
+                continue
+            label = probe.name + (" HTTPS" if probe.url.startswith("https:") else "")
             try:
                 response = self._get_check_target(probe.url)
                 if response.status_code == probe.status and (
-                    probe.text is None or probe.text in response.text
+                    probe.text is None or probe.text == response.text.strip()
                 ):
-                    passed += 1
+                    passed.add(probe.name)
                 else:
-                    errors.append(f"{probe.name}返回 {response.status_code}")
+                    errors.append(f"{label}返回 {response.status_code}")
+                    if 300 <= response.status_code < 400:
+                        location = urlsplit(response.headers.get("Location", ""))
+                        if location.hostname == "net.szu.edu.cn":
+                            unreachable += 1
+                        if location.hostname == "172.30.255.42":
+                            dormitory_portal = True
             except requests.RequestException as exc:
-                errors.append(f"{probe.name} {type(exc).__name__}")
-            remaining = len(PROBES) - index - 1
-            if passed >= PROBES_REQUIRED or passed + remaining < PROBES_REQUIRED:
-                break  # the verdict can no longer change
+                errors.append(f"{label} {type(exc).__name__}")
+                if isinstance(exc, requests.Timeout):
+                    unreachable += 1
+            if len(passed) >= PROBES_REQUIRED:
+                break  # two failures still require checking the third provider
 
-        if passed >= PROBES_REQUIRED:
+        if len(passed) >= PROBES_REQUIRED:
             latency = round((time.perf_counter() - started) * 1000)
             mode = "（校园网直连）" if self.direct_route else ""
-            return ConnectionResult(True, f"网络连接正常{mode}", latency)
+            fallback = "，HTTPS 复核通过" if probe.url.startswith("https:") else ""
+            return ConnectionResult(True, f"网络连接正常{mode}{fallback}", latency)
 
         detail = " / ".join(errors) if errors else "无响应"
-        return ConnectionResult(False, f"直连外网不可用（{detail}）")
+        return ConnectionResult(
+            False, f"直连外网不可用（{len(passed)}/{len(PROBES)} 通过，{detail}）",
+            all_unreachable=unreachable == len(PROBES) + len(HTTPS_PROBES),
+            dormitory_portal=dormitory_portal,
+        )
+
+    def _can_submit(self) -> bool:
+        return (
+            not self.cancelled() and self.direct_route is not None
+            and self.direct_route.current()
+        )
+
+    def _mark_submitted(self) -> None:
+        self._submitted = True
 
     def _teaching_srun_client(self, config: AppConfig) -> SrunClient:
         # Real hostname with full TLS verification; in direct mode the
@@ -185,6 +241,9 @@ class NetworkClient:
             config.password,
             session=self.portal_session,
             base_url="https://net.szu.edu.cn",
+            expected_ip=self.direct_route.source_ip if self.direct_route else None,
+            can_submit=self._can_submit,
+            on_submit=self._mark_submitted,
         )
 
     def _teaching_status(
@@ -194,8 +253,11 @@ class NetworkClient:
     ) -> SrunStatus | None:
         try:
             status = self._teaching_srun_client(config).status()
+        except UnsafeLogin:
+            notes.append("认证服务证书、地址或跳转检查失败，停止认证")
+            return None
         except (ConnectionError, requests.RequestException) as exc:
-            notes.append(f"查询认证状态失败：{exc}")
+            notes.append(f"查询认证状态失败（{type(exc).__name__}）")
             return None
         if status.online is None:
             notes.append(f"认证服务器返回未知状态：{status.describe()}")
@@ -211,6 +273,9 @@ class NetworkClient:
         return status.online if status else None
 
     def _login_dormitory(self, config: AppConfig) -> str:
+        if not self._can_submit():
+            raise UnsafeLogin("无法确认本机网卡，已取消认证")
+        self._mark_submitted()
         response = self.portal_session.get(
             DORMITORY_LOGIN_URL,
             params={
@@ -218,27 +283,33 @@ class NetworkClient:
                 "user_password": config.password,
             },
             timeout=(4, 10),
-            allow_redirects=True,
+            allow_redirects=False,
         )
+        if response.status_code in (401, 403):
+            raise LoginRefused("宿舍区认证被拒绝")
+        if 300 <= response.status_code < 400:
+            raise UnsafeLogin("宿舍认证返回跳转，未跟随")
         response.raise_for_status()
         payload = _parse_jsonp_object(response.text)
         message = str(payload.get("msg", "")).strip()
-        success = (
-            payload.get("result") in (1, "1", True)
-            or "success" in message.lower()
-            or "成功" in message
-        )
-        if not success:
-            raise ConnectionError(message or "宿舍区认证失败，请检查账号和密码")
-        return message or "宿舍区认证成功"
+        if payload.get("result") in (1, "1", True) or message.lower() in ("success", "认证成功"):
+            return "宿舍区认证服务已接受登录"
+        reply = login_reply(payload)
+        if reply.already_online:
+            return reply.message
+        if reply.rejected:
+            raise LoginRefused("宿舍区认证被拒绝")
+        raise ConnectionError("宿舍区认证未确认")
 
     def _login_teaching(self, config: AppConfig) -> str:
         result = self._teaching_srun_client(config).login()
+        if result.rejected:
+            raise LoginRefused("教学 / 办公区认证被拒绝")
+        if result.already_online:
+            return "认证服务返回已在线"
         if not result.success:
-            raise ConnectionError(
-                f"教学 / 办公区认证失败：{result.message or '请检查账号和密码'}"
-            )
-        return result.message
+            raise ConnectionError("教学 / 办公区认证未确认")
+        return "教学 / 办公区认证服务已接受登录"
 
     def send_login(
         self,
@@ -246,31 +317,13 @@ class NetworkClient:
         progress_callback: ProgressCallback | None = None,
     ) -> str:
         zone = config.zone
-        if zone == ZONE_AUTO:
-            errors: list[str] = []
-            attempts = (
-                ("教学 / 办公区", self._login_teaching),
-                ("宿舍区", self._login_dormitory),
-            )
-            for zone_name, login in attempts:
-                if progress_callback:
-                    progress_callback(f"自动尝试：正在使用{zone_name}认证…")
-                try:
-                    return login(config)
-                except (ConnectionError, requests.RequestException) as exc:
-                    errors.append(f"{zone_name}：{exc}")
-            details = "；".join(errors)
-            raise ConnectionError(
-                f"自动尝试均未成功，请手动选择实际区域。{details}"
-            )
-
         if progress_callback:
             zone_name = "宿舍区" if zone == ZONE_DORMITORY else "教学 / 办公区"
             progress_callback(f"正在使用{zone_name}认证…")
 
         if zone == ZONE_DORMITORY:
             return self._login_dormitory(config)
-        if zone == ZONE_OFFICE:
+        if zone in (ZONE_OFFICE, ZONE_AUTO):
             return self._login_teaching(config)
         raise ConnectionError("无法确定校园网区域")
 
@@ -279,84 +332,221 @@ class NetworkClient:
         config: AppConfig,
         progress_callback: ProgressCallback | None = None,
     ) -> ConnectionResult:
-        self._configure_direct(config.direct_mode)
-        notes: list[str] = []
-        teaching = config.zone == ZONE_OFFICE
-        authentication_expired = False
-        # True when the server confirmed the session is still online: then a
-        # failed probe is an internet hiccup, not a lost login.
-        authenticated = False
-        if teaching:
-            status = self._teaching_status(config, notes)
-            authentication_expired = status is not None and status.online is False
-            authenticated = status is not None and status.online is True
-            if authentication_expired:
-                # The device list is gone once we are offline; the last one
-                # logged shows who was online right before the drop.
-                self._last_device_summary = None
-                if progress_callback:
-                    progress_callback(
-                        "检测到校园网认证已失效（服务器返回 "
-                        f"{status.describe()}），正在重新认证…"
-                    )
+        state = self.recovery
+        if not state.lock.acquire(blocking=False):
+            return ConnectionResult(False, "检测已在进行，本轮不重复认证")
+        try:
+            state.configure(config.username, config.password, config.zone, config.direct_mode)
+            self._configure_direct(config.direct_mode)
+            result = self._check(config, progress_callback)
+            if result.connected and self.direct_route and not self.direct_route.current():
+                state.reset_evidence()
+                return ConnectionResult(
+                    False, "检测或重连失败：测通时物理网卡已变化，重新检测",
+                    check_uu=False, notes=result.notes,
+                )
+            return result
+        except DirectNetworkError as exc:
+            state.reset_evidence()
+            return ConnectionResult(False, f"检测或重连失败：{exc}；不提交认证")
+        except Exception:
+            state.reset_evidence()
+            raise
+        finally:
+            state.lock.release()
 
-        if not authentication_expired:
+    def _check(self, config: AppConfig, progress: ProgressCallback | None) -> ConnectionResult:
+        notes: list[str] = []
+        teaching = config.zone in (ZONE_OFFICE, ZONE_AUTO)
+        status = self._teaching_status(config, notes) if teaching else None
+        expired = status is not None and status.online is False
+
+        if expired:
+            # Keep the original fast path. A few outside sites can remain
+            # available even after SRun explicitly reports not_online_error.
+            self._last_device_summary = None
+            self.recovery.reset_evidence()
+            if progress:
+                progress("检测到校园网认证已失效（not_online_error），正在核实网络…")
+            if config.zone == ZONE_AUTO:
+                # A specific dormitory portal is evidence. An SRun
+                # rejection, certificate failure or timeout is not.
+                current = self.check_connection()
+                if current.dormitory_portal and not current.connected:
+                    config = replace(config, zone=ZONE_DORMITORY)
+                    expired = False
+        else:
             current = self.check_connection()
             if current.connected:
-                return replace(current, notes=tuple(notes))
-            if authenticated:
-                # The server says this PC is logged in, so logging in again
-                # cannot help: the problem is beyond the campus login (school
-                # uplink or the probe sites).  Report it and let the monitor
-                # re-check soon.
-                return ConnectionResult(
-                    False,
-                    f"认证在线，但{current.message}；不是认证问题，暂不重新登录",
-                    notes=tuple(notes),
-                )
-            if progress_callback:
-                progress_callback(f"外网检测失败：{current.message}（认证状态未知），尝试重新登录…")
+                return self._healthy(replace(
+                    current, check_uu=not teaching or not self._owner_problem(status)
+                ), notes)
+            if status and status.online:
+                return self._online_outage(config, status, current, notes, progress)
+            self.recovery.reset_evidence()
+            if config.zone != ZONE_DORMITORY:
+                return self._skip(current, notes, "无法确认认证状态")
+            if not (current.dormitory_portal or current.all_unreachable):
+                return self._skip(current, notes, "未确认宿舍认证入口或整体断网")
 
-        login_message = self.send_login(config, progress_callback)
-        if progress_callback:
-            progress_callback(f"{login_message}，正在等待外网恢复…")
+        # Legacy explicit offline login still goes first, but a failed
+        # request, untrusted DNS or a foreign gateway is not an expired login.
+        if not config.direct_mode and self._allow_direct_setup:
+            self._configure_direct(True)
+            if expired:
+                status = self._teaching_status(config, notes)
+                if status is None or status.online is not False:
+                    return ConnectionResult(False, "直连复核未确认认证已失效，不提交认证", notes=tuple(notes))
+        if not self.direct_route:
+            return ConnectionResult(False, "无法确认物理网卡，不提交认证", notes=tuple(notes))
+        self.direct_route.validate_campus()
+        if expired and (
+            status.account_matches is False
+            or (status.online_ip and status.online_ip != self.direct_route.source_ip)
+            or any(device.ip != self.direct_route.source_ip for device in status.devices)
+        ):
+            return ConnectionResult(False, "认证失效信息与本机不符，不提交认证", notes=tuple(notes))
+        return self._attempt(config, notes, progress, refresh=False)
+
+    def _healthy(self, result: ConnectionResult, notes: list[str]) -> ConnectionResult:
+        if self.recovery.count:
+            notes.append("外网复测通过，清除连续异常计时，保留重试限额")
+        self.recovery.recovered()
+        return replace(result, notes=tuple(notes))
+
+    def _skip(self, current: ConnectionResult, notes: list[str], reason: str) -> ConnectionResult:
+        self.recovery.reset_evidence()
+        return replace(current, message=f"{current.message}；{reason}，不提交认证", notes=tuple(notes))
+
+    def _owner_problem(self, status: SrunStatus | None) -> str:
+        route = self.direct_route
+        if not route or not route.adapter or not status or status.online is not True:
+            return "缺少物理网卡或在线状态复核"
+        if status.account_matches is not True or status.online_ip != route.source_ip:
+            return "无法确认是本机保存的账号和地址"
+        if len(status.devices) != 1 or status.devices[0].ip != route.source_ip:
+            return "账号有其他设备或缺少唯一的本机设备记录"
+        if not status.login_time:
+            return "缺少本次登录时间"
+        return ""
+
+    def _online_outage(
+        self, config: AppConfig, status: SrunStatus, current: ConnectionResult,
+        notes: list[str], progress: ProgressCallback | None,
+    ) -> ConnectionResult:
+        current = replace(current, message=f"认证在线，但{current.message}")
+        if not config.direct_mode:
+            return self._skip(current, notes, "未开启物理网卡直连")
+        if not current.all_unreachable:
+            return self._skip(current, notes, "有目标响应或证据不足，未确认整体断网")
+        reason = self._owner_problem(status)
+        if reason:
+            return self._skip(current, notes, reason)
+        route = self.direct_route
+        try:
+            route.validate_campus(PROBE_HOSTS)
+        except DirectNetworkError as exc:
+            return self._skip(current, notes, str(exc))
+
+        state = self.recovery
+        ready, timing = state.observe((route.adapter, status.login_time))
+        blocked = state.blocked(refresh=True)
+        if state.count == 1 or (ready and not blocked):
+            # Re-open sockets on the freshly resolved route. Check on the
+            # first failure and again right before any credential operation.
+            self._fresh_sessions()
+            verified = self.check_connection()
+            if verified.connected:
+                notes.append("直连即时复核通过，取消本轮刷新")
+                return self._healthy(verified, notes)
+            if not verified.all_unreachable:
+                return self._skip(verified, notes, "直连复核未确认整体断网")
+            confirmed = self._teaching_status(config, notes)
+            reason = self._owner_problem(confirmed)
+            if reason or confirmed.login_time != status.login_time or not route.current():
+                return self._skip(current, notes, reason or "复核时网卡或会话已变化")
+        notes.append(f"本机唯一会话、物理网卡、网关和直连 DNS 通过，三目标均不可用；{timing}")
+        if not ready or blocked:
+            return replace(
+                current, notes=tuple(notes),
+                message=f"{current.message}；{blocked or '继续观察，暂不刷新'}",
+            )
+        if progress:
+            progress(f"认证在线但外网持续中断，{timing}；复核仍异常，仅尝试本机登录，不登出")
+        # Pin auto mode to verified SRun. Never fall through to ePortal
+        # because of a duplicate login, certificate error or timeout.
+        return self._attempt(replace(config, zone=ZONE_OFFICE), notes, progress, refresh=True)
+
+    def _attempt(
+        self, config: AppConfig, notes: list[str],
+        progress: ProgressCallback | None, *, refresh: bool,
+    ) -> ConnectionResult:
+        state = self.recovery
+        blocked = state.blocked(refresh)
+        if blocked or not self._can_submit():
+            return ConnectionResult(
+                False, f"直连外网不可用或认证已失效；{blocked or '已暂停或网卡变化，取消认证'}",
+                notes=tuple(notes),
+            )
+        state.reserve(refresh)
+        self._submitted = False
+        teaching = config.zone in (ZONE_OFFICE, ZONE_AUTO)
+        notes.append(f"已安排限频，{state.blocked(refresh)}")
+        try:
+            login_message = self.send_login(config, progress)
+        except LoginRefused:
+            state.reject(config.username, config.password)
+            return ConnectionResult(
+                False, f"检测或重连失败：{state.blocked(refresh)}",
+                login_attempted=self._submitted, check_uu=False, notes=tuple(notes),
+            )
+        except UnsafeLogin:
+            state.reset_evidence()
+            return ConnectionResult(
+                False, "检测或重连失败：证书、地址、网卡或设置变化，已停止提交",
+                check_uu=False, notes=tuple(notes),
+            )
+        except (OSError, requests.RequestException) as exc:
+            # A timeout may occur after the portal processed the request.
+            # Never print an exception containing the query string.
+            login_message = f"未确认认证结果（{type(exc).__name__}）"
+        if progress:
+            progress(f"{login_message}，正在复测外网…")
 
         verified = ConnectionResult(False, "直连外网不可用（未检测）")
         for attempt, delay in enumerate(self.verify_delays, start=1):
             self.sleeper(delay)
+            if not self._can_submit():
+                state.reset_evidence()
+                return ConnectionResult(
+                    False, "检测或重连失败：已暂停或物理网卡变化，停止复查",
+                    login_attempted=self._submitted, check_uu=False, notes=tuple(notes),
+                )
             verified = self.check_connection()
             if verified.connected:
-                if teaching:
-                    self._teaching_status(config, notes)
+                verified_owner = not teaching or not self._owner_problem(self._teaching_status(config, notes))
+                state.recovered()
                 return ConnectionResult(
-                    True,
-                    "已自动重连，网络恢复正常",
-                    verified.latency_ms,
-                    reconnected=True,
-                    login_attempted=True,
+                    True, "已自动重连，网络恢复正常（外网复测通过）" if self._submitted else "网络连接正常（复测通过）",
+                    verified.latency_ms, reconnected=self._submitted, login_attempted=self._submitted,
+                    check_uu=self._submitted and verified_owner,
                     notes=tuple(notes),
                 )
-            if progress_callback and attempt < len(self.verify_delays):
-                progress_callback(
-                    f"外网尚未恢复，{self.verify_delays[attempt]:g} 秒后再次复查…"
-                )
+            if not verified.all_unreachable:
+                state.reset_evidence()
+            if progress and attempt < len(self.verify_delays):
+                progress(f"外网尚未恢复，{self.verify_delays[attempt]:g} 秒后再次复查…")
 
         recheck = ""
         if teaching:
             status = self._teaching_status(config, notes)
-            if status is None:
-                recheck = "；复查认证状态失败"
+            if status is None or status.online is None:
+                recheck = "；复查认证状态未知"
             elif status.online:
-                recheck = "；复查认证状态：在线（认证正常，但外网不通）"
+                recheck = "；复查认证状态在线，不能据此判断外网恢复"
             else:
-                recheck = (
-                    f"；复查认证状态：仍不在线（{status.describe()}），"
-                    "可能刚登录就被其他设备挤下线"
-                )
+                recheck = "；复查认证状态仍不在线"
         return ConnectionResult(
-            False,
-            "认证服务器已接受登录，但外网仍不可用"
-            f"（最后一次检测：{verified.message}{recheck}）",
-            login_attempted=True,
-            notes=tuple(notes),
+            False, f"{login_message}，外网仍不可用（{verified.message}{recheck}）；{state.blocked(refresh)}",
+            login_attempted=self._submitted, notes=tuple(notes),
         )

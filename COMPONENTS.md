@@ -1,6 +1,6 @@
 # Components
 
-- SZU Network Guardian: https://github.com/Georgeupup/szu-network-guardian (MIT; local Claude version provided by user).
+- SZU Network Guardian: https://github.com/Georgeupup/szu-network-guardian (MIT).
 - Qt / PySide6 Essentials 6.12.0 / Shiboken6 6.12.0: LGPL-3.0 option. Qt source: https://code.qt.io/cgit/qt/qtbase.git/ ; Qt for Python source: https://code.qt.io/cgit/pyside/pyside-setup.git/ . Libraries are dynamically loaded from the PyInstaller extraction directory. Complete application source and rebuild instructions are provided to allow rebuilding with replacement compatible libraries.
 - Python: https://www.python.org/ (PSF license).
 - Requests: https://requests.readthedocs.io/ (Apache-2.0).

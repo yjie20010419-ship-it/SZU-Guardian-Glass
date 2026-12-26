@@ -179,17 +179,17 @@ class UuRemoteRestartTests(unittest.TestCase):
         self.assertIn("30 秒后复查", waiting[0].message)
         self.assertEqual(waiting[1].next_in_seconds, 300)
 
-    def test_recovery_after_an_error_restarts(self):
+    def test_probe_exception_does_not_schedule_a_restart(self):
         _, restarts = self.run_cycles([RuntimeError("boom"), self.ONLINE])
 
-        self.assertEqual(len(restarts), 1)
+        self.assertEqual(restarts, [])
 
-    def test_every_reconnect_restarts_again(self):
+    def test_flapping_does_not_restart_twice(self):
         _, restarts = self.run_cycles(
             [self.RECONNECTED, self.ONLINE, self.RECONNECTED]
         )
 
-        self.assertEqual(len(restarts), 2)
+        self.assertEqual(len(restarts), 1)
 
     def test_disabled_option_skips_the_restart(self):
         config = AppConfig(username="u", password="p", restart_uu_remote=False)

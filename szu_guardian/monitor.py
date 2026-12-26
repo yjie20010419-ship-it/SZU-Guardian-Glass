@@ -7,6 +7,7 @@ from typing import Callable
 
 from .models import AppConfig
 from .network import NetworkClient
+from .recovery import Recovery
 from .uu_remote import RestartResult
 
 UuRestarter = Callable[[Callable[[str], None]], RestartResult]
@@ -32,6 +33,7 @@ class MonitorController:
     # After a failed check, look again sooner than the normal interval:
     # 30 s, then 60 s, then every 120 s (never later than the interval).
     RETRY_DELAYS = (30.0, 60.0, 120.0)
+    UU_COOLDOWN = 1800.0
 
     @classmethod
     def next_delay(cls, config: AppConfig, failures: int) -> float:
@@ -45,6 +47,9 @@ class MonitorController:
         event_callback: Callable[[MonitorEvent], None],
         client_factory: Callable[[], NetworkClient] = NetworkClient,
         uu_restarter: UuRestarter | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        observe_only_seconds: float = 0,
     ):
         self.event_callback = event_callback
         self.client_factory = client_factory
@@ -56,6 +61,44 @@ class MonitorController:
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
         self._pending_config: AppConfig | None = None
+        self._rebind = threading.Event()
+        self.recovery = Recovery(clock)
+        self._observe_until = clock() + observe_only_seconds
+        self._uu_next = 0.0
+        self._uu_client: NetworkClient | None = None
+        self._uu_deadline = 0.0
+
+    def actions_cancelled(self) -> bool:
+        return (
+            self._stop_event.is_set() or self._rebind.is_set()
+            or self._pending_config is not None or self.recovery.clock() < self._observe_until
+        )
+
+    def uu_cancelled(self) -> bool:
+        """A stale successful check cannot justify interrupting a remote client."""
+        route = getattr(self._uu_client, "direct_route", None)
+        if self.actions_cancelled() or self.recovery.clock() >= self._uu_deadline or route is None:
+            return True
+        try:
+            return not route.current()
+        except OSError:
+            return True
+
+    def uu_network_ready(self) -> bool:
+        """Read-only internet recheck after UU's grace period, without login."""
+        if self.uu_cancelled():
+            return False
+        return self._uu_client.check_connection().connected and not self.uu_cancelled()
+
+    def _client(self) -> NetworkClient:
+        client = self.client_factory()
+        if isinstance(client, NetworkClient):
+            # A failed probe rebuilds sockets; it must not rebuild retry history.
+            client.recovery = self.recovery
+            client.cancelled = self.actions_cancelled
+            if client.sleeper is time.sleep:
+                client.sleeper = self._stop_event.wait
+        return client
 
     @property
     def running(self) -> bool:
@@ -68,6 +111,9 @@ class MonitorController:
                 return
             self._stop_event.clear()
             self._wake_event.clear()
+            self._rebind.clear()
+            self._pending_config = None
+            self.recovery.reset_evidence()
             copied = replace(config)
             self._thread = threading.Thread(
                 target=self._run_loop,
@@ -80,6 +126,11 @@ class MonitorController:
     def check_now(self) -> None:
         if self.running:
             self._wake_event.set()
+
+    def network_changed(self) -> None:
+        """Invalidate sockets but let the actual adapter identity decide continuity."""
+        self._rebind.set()
+        self.check_now()
 
     def update_config(self, config: AppConfig) -> None:
         """Hand new settings to the running loop and check right away."""
@@ -105,20 +156,26 @@ class MonitorController:
         self.event_callback(event)
 
     def _run_loop(self, config: AppConfig) -> None:
-        client = self.client_factory()
+        client = self._client()
         self._emit(MonitorEvent("checking", "正在检测网络状态…"))
-        # Set once a login has been sent (or a check crashed mid-way) and the
-        # network is not back yet: the restart of UU Remote is then owed on
-        # the first check that finds the network working again.
+        # Only a login in this network context can schedule a UU health check.
         uu_restart_owed = False
+        uu_route = None
         failures = 0
 
         while not self._stop_event.is_set():
             self._wake_event.clear()
+            if self._rebind.is_set():
+                self._rebind.clear()
+                client = self._client()
             pending = self._take_pending_config()
             if pending is not None:
                 if _connection_settings(pending) != _connection_settings(config):
-                    client = self.client_factory()
+                    self.recovery.reset_evidence()
+                    uu_restart_owed = False
+                    client = self._client()
+                if not pending.restart_uu_remote:
+                    uu_restart_owed = False
                 config = pending
             try:
                 result = client.ensure_connected(
@@ -129,8 +186,14 @@ class MonitorController:
                 )
                 for note in getattr(result, "notes", ()):
                     self._emit(MonitorEvent("note", note))
-                if result.reconnected or getattr(result, "login_attempted", False):
-                    uu_restart_owed = True
+                adapter = getattr(getattr(client, "direct_route", None), "adapter", None)
+                if not result.check_uu or (
+                    uu_restart_owed and uu_route != adapter and (adapter or result.connected)
+                ):
+                    uu_restart_owed = False
+                if (result.reconnected or result.login_attempted) and result.check_uu:
+                    uu_restart_owed = config.restart_uu_remote
+                    uu_route = adapter
                 if result.connected:
                     failures = 0
                     self._emit(
@@ -143,29 +206,35 @@ class MonitorController:
                     )
                     if uu_restart_owed:
                         uu_restart_owed = False
-                        self._restart_uu_remote(config, result.latency_ms)
+                        self._uu_client = client
+                        self._uu_deadline = self.recovery.clock() + 90
+                        try:
+                            self._restart_uu_remote(config, result.latency_ms)
+                        finally:
+                            self._uu_client = None
                 else:
                     failures += 1
                     self._emit(MonitorEvent("offline", result.message, "warning"))
                     # A sleep/wake cycle or DHCP renewal can invalidate the
                     # bound source address, DNS route, and HTTP sessions.
-                    client = self.client_factory()
+                    client = self._client()
             except Exception as exc:
                 failures += 1
-                uu_restart_owed = True
+                self.recovery.reset_evidence()
                 self._emit(
                     MonitorEvent(
                         "offline",
-                        f"检测或重连失败：{exc}",
+                        f"检测或重连失败（{type(exc).__name__}），将重新检查物理网卡",
                         "error",
                     )
                 )
-                client = self.client_factory()
+                client = self._client()
 
             if self._stop_event.is_set():
                 break
             delay = self.next_delay(config, failures)
             if failures:
+                delay = self.recovery.check_delay(delay)
                 text = f"{delay:g} 秒后复查（连续第 {failures} 次异常）"
             else:
                 text = f"下次检测将在 {config.interval_minutes} 分钟内进行"
@@ -174,7 +243,9 @@ class MonitorController:
             if wait_reason == "stop" or self._stop_event.is_set():
                 break
             if wait_reason == "resume":
-                client = self.client_factory()
+                self.recovery.reset_evidence()
+                uu_restart_owed = False
+                client = self._client()
                 self._emit(
                     MonitorEvent(
                         "checking",
@@ -191,11 +262,16 @@ class MonitorController:
         config: AppConfig,
         latency_ms: int | None,
     ) -> None:
-        """Restart UU Remote once the network is back after a reconnect."""
+        """Run at most one automatic UU health check per recovery window."""
         if not config.restart_uu_remote or self.uu_restarter is None:
             return
-        if self._stop_event.is_set():
+        if self.actions_cancelled():
             return
+        now = self.recovery.clock()
+        if now < self._uu_next:
+            self._emit(MonitorEvent("note", "30 分钟内已检查过 UU 远程，跳过重复操作"))
+            return
+        self._uu_next = now + self.UU_COOLDOWN
         try:
             result = self.uu_restarter(
                 lambda message: self._emit(
@@ -206,7 +282,7 @@ class MonitorController:
             self._emit(
                 MonitorEvent(
                     "online",
-                    f"重启 UU 远程时出错：{exc}",
+                    f"重启 UU 远程时出错（{type(exc).__name__}）",
                     "error",
                     latency_ms,
                 )
@@ -216,10 +292,9 @@ class MonitorController:
 
     def _wait_until_next_check(self, interval_seconds: float) -> str:
         """Wait for a manual check, the normal deadline, or a wake-up gap."""
-        started = time.time()
-        deadline = started + interval_seconds
+        deadline = self.recovery.clock() + interval_seconds
         while not self._stop_event.is_set():
-            remaining = max(0.0, deadline - time.time())
+            remaining = max(0.0, deadline - self.recovery.clock())
             if remaining == 0:
                 return "interval"
 

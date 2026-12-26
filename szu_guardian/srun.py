@@ -13,7 +13,7 @@ import hmac
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -137,12 +137,11 @@ class SrunStatus:
     online_ip: str = ""
     login_time: int | None = None
     devices: tuple[SrunDevice, ...] = ()
+    account_matches: bool | None = None
 
     def describe(self) -> str:
-        parts = [self.code or "无返回码"]
-        if self.detail and self.detail != self.code:
-            parts.append(self.detail)
-        return "，".join(parts)
+        # Do not put a server-supplied string (potentially a URL) in a log.
+        return self.code if self.code in ("ok", "not_online_error") else "未知返回码"
 
 
 def _parse_devices(raw: object) -> tuple[SrunDevice, ...]:
@@ -156,7 +155,7 @@ def _parse_devices(raw: object) -> tuple[SrunDevice, ...]:
     devices = []
     for value in raw.values():
         if not isinstance(value, dict):
-            continue
+            return ()  # an incomplete list cannot prove sole ownership
         name = str(value.get("class_name") or value.get("os_name") or "未知设备")
         devices.append(SrunDevice(name, str(value.get("ip") or "")))
     return tuple(sorted(devices, key=lambda device: (device.ip, device.name)))
@@ -175,6 +174,52 @@ class SrunLoginResult:
     success: bool
     message: str
     client_ip: str = ""
+    already_online: bool = False
+    rejected: bool = False
+
+
+class UnsafeLogin(ConnectionError):
+    """Never try another portal after a trust, identity or cancellation failure."""
+
+
+class LoginRefused(ConnectionError):
+    """A definite refusal; retries require a credential change."""
+
+
+def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
+    """Classify locally. Never echo raw server text, IPs or request parameters."""
+    detail = " ".join(
+        str(data.get(k) or "") for k in (
+            "error", "res", "error_msg", "suc_msg", "ecode", "errcode", "msg", "message"
+        )
+    ).strip().casefold()
+    refused = any(word in detail for word in (
+        "password", "passwd", "user not found", "unknown user", "user_not_found",
+        "authentication failed", "auth_error", "invalid user", "invalid account",
+        "denied", "forbidden", "locked", "disabled", "banned", "captcha",
+        "e2531", "e2553", "e2901", "e2902", "密码", "口令", "欠费", "禁用",
+        "锁定", "冻结", "认证失败", "账号错误", "帐号错误", "用户不存在", "无权限",
+        "拒绝", "验证码", "设备数", "用户数", "终端数", "并发数", "超出上限",
+    ))
+    if refused:
+        return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
+    if any(word in detail for word in (
+        "already online", "already_online", "has_been_online", "已在线",
+        "已经在线", "已登录", "已经登录", "重复登录",
+    )):
+        return SrunLoginResult(False, "认证服务返回已在线", client_ip, already_online=True)
+    if (data.get("error") in ("ok", None, "") and data.get("res") in ("ok", None, "")
+            and (data.get("error") == "ok" or data.get("res") == "ok" or data.get("st") == 1)):
+        return SrunLoginResult(True, "认证服务已接受登录", client_ip)
+    transient = any(word in detail for word in (
+        "timeout", "timed out", "not responding", "busy", "try again", "unavailable",
+        "network", "超时", "稍后", "繁忙", "无响应", "无应答", "网络异常", "服务异常",
+    ))
+    # An unrecognised explicit denial is safer to stop on than to repeat.
+    return SrunLoginResult(
+        False, "认证服务暂未接受登录" if transient else "认证服务未批准登录",
+        client_ip, rejected=bool(detail) and not transient,
+    )
 
 
 class SrunClient:
@@ -184,10 +229,17 @@ class SrunClient:
         password: str,
         session: requests.Session | None = None,
         base_url: str = SRUN_BASE_URL,
+        *,
+        expected_ip: str | None = None,
+        can_submit: Callable[[], bool] | None = None,
+        on_submit: Callable[[], None] | None = None,
     ):
         self.username = username
         self.password = password
         self.base_url = base_url.rstrip("/")
+        self.expected_ip = expected_ip
+        self.can_submit = can_submit
+        self.on_submit = on_submit
         self.session = session or requests.Session()
         self.session.trust_env = False
         self.session.headers.update(
@@ -205,6 +257,8 @@ class SrunClient:
     # Redirects are never followed, so credentials cannot be sent elsewhere.
 
     def _get(self, path: str, params: dict[str, str] | None = None, timeout=(4, 10)) -> requests.Response:
+        if self.base_url != SRUN_BASE_URL or getattr(self.session, "verify", True) is False:
+            raise UnsafeLogin("认证地址或证书设置不可信")
         try:
             return self.session.get(
                 f"{self.base_url}{path}",
@@ -213,12 +267,16 @@ class SrunClient:
                 allow_redirects=False,
             )
         except requests.exceptions.SSLError as exc:
-            raise ConnectionError(
+            raise UnsafeLogin(
                 "认证服务器证书校验失败，为保护密码已停止认证（可能遭到中间人攻击，或学校证书出了问题）"
             ) from exc
 
     def _get_jsonp(self, path: str, params: dict[str, str]) -> dict[str, Any]:
         response = self._get(path, params)
+        if response.status_code in (401, 403):
+            raise LoginRefused("认证服务拒绝请求")
+        if 300 <= response.status_code < 400:
+            raise UnsafeLogin("认证服务返回跳转，未跟随")
         response.raise_for_status()
         return _parse_jsonp(response.text)
 
@@ -230,6 +288,8 @@ class SrunClient:
                 match = re.search(r"ac_id=(\d+)", search_text)
                 if match:
                     return match.group(1)
+        except UnsafeLogin:
+            raise
         except (requests.RequestException, ConnectionError):
             pass
         return DEFAULT_AC_ID
@@ -249,6 +309,7 @@ class SrunClient:
             online = False
         elif result == "ok":
             online = True
+        user = str(status_data.get("user_name") or "").strip()
         return SrunStatus(
             online=online,
             code=code,
@@ -256,6 +317,7 @@ class SrunClient:
             online_ip=str(status_data.get("online_ip") or ""),
             login_time=_int_or_none(status_data.get("add_time")),
             devices=_parse_devices(status_data.get("online_device_detail")),
+            account_matches=user == self.username.strip() if user else None,
         )
 
     def is_online(self) -> bool | None:
@@ -264,22 +326,22 @@ class SrunClient:
 
     def login(self) -> SrunLoginResult:
         ac_id = self.discover_ac_id()
+        if self.can_submit and not self.can_submit():
+            raise UnsafeLogin("网卡或设置变化，已取消认证")
         challenge_data = self._get_jsonp(
             "/cgi-bin/get_challenge",
             {"callback": "_", "username": self.username, "ip": ""},
         )
-        if challenge_data.get("error") not in ("ok", None, ""):
-            message = str(
-                challenge_data.get("error_msg")
-                or challenge_data.get("error")
-                or "获取认证挑战失败"
-            )
-            return SrunLoginResult(False, message)
+        if (challenge_data.get("error") not in ("ok", None, "")
+                or challenge_data.get("res") not in ("ok", None, "")):
+            return login_reply(challenge_data)
 
         challenge = str(challenge_data.get("challenge", ""))
         client_ip = str(challenge_data.get("client_ip", ""))
         if not challenge or not client_ip:
             return SrunLoginResult(False, "认证服务器未返回 challenge 或客户端 IP")
+        if self.expected_ip and client_ip != self.expected_ip:
+            raise UnsafeLogin("认证服务识别的地址与本机不一致")
 
         password_md5 = hmac_md5(self.password, challenge)
         info_json = json.dumps(
@@ -308,6 +370,10 @@ class SrunClient:
         )
         checksum = hashlib.sha1(checksum_source.encode("utf-8")).hexdigest()
 
+        if self.can_submit and not self.can_submit():
+            raise UnsafeLogin("网卡或设置变化，已取消认证")
+        if self.on_submit:
+            self.on_submit()
         portal_data = self._get_jsonp(
             "/cgi-bin/srun_portal",
             {
@@ -326,28 +392,4 @@ class SrunClient:
                 "type": "1",
             },
         )
-        success = (
-            portal_data.get("error") == "ok"
-            or portal_data.get("res") == "ok"
-            or portal_data.get("st") == 1
-        )
-        if success:
-            server_note = str(
-                portal_data.get("suc_msg") or portal_data.get("error") or ""
-            ).strip()
-            note = "，".join(
-                part for part in (server_note, f"IP {client_ip}") if part
-            )
-            return SrunLoginResult(
-                True,
-                f"教学 / 办公区认证成功（{note}）",
-                client_ip,
-            )
-
-        message = str(
-            portal_data.get("error_msg")
-            or portal_data.get("error")
-            or portal_data.get("res")
-            or "认证失败"
-        )
-        return SrunLoginResult(False, message, client_ip)
+        return login_reply(portal_data, client_ip)
