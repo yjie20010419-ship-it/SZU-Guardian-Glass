@@ -193,7 +193,13 @@ class ProtectedFlow:
     def _authority(self, client, cfg, ctx, *, offline):
         if not self._allowed(client, cfg, ctx):
             raise ProtectionError("已取消、换网或设置变化，停止本次重登")
-        status = client._teaching_status(cfg, [])
+        try:
+            status = client._teaching_status(cfg, [])
+        except RateLimited:
+            # The status reader has already persisted the service deadline.
+            # Keep this veto distinct from a retryable transport error when
+            # urllib3 calls us immediately before writing a protected GET.
+            raise ProtectionError("认证状态查询限流，已停止准备并保留冷却") from None
         if status is None and getattr(client, "_status_timeout", False) and self._allowed(client, cfg, ctx):
             raise RemoteHold("只读身份查询超时", timeout=True)
         ok = (status and status.local_offline(ctx.route.source_ip)) if offline else _same(status, ctx.previous, ctx.route)
@@ -475,6 +481,9 @@ class ProtectedFlow:
     def _paired(self, client, cfg, ctx, notes, progress):
         confirmed = False
         for attempt in range(1 if ctx.manual else self.book.record.prepares, 2):
+            record = self.book.record
+            if record.ticket != ctx.ticket or record.campus != ("hold" if ctx.manual else "offline"):
+                raise ProtectionError("原补登事务已变化，停止准备")
             if not self._allowed(client, cfg, ctx) or not ctx.manual and self.book.now() >= self.book.record.restore_until:
                 raise ProtectionError("已取消或网络改变，请在本机手动登录")
             ctx.route.validate_campus()
@@ -512,6 +521,12 @@ class ProtectedFlow:
                 if ctx.login_written:
                     notes.append("登录结果不明，只核对新会话和外网")
                     break
+                # Even if a transport masks the original reason, only the
+                # same still-unwritten, automatic offline ticket may retry.
+                record = self.book.record
+                if (record.campus != "offline" or record.ticket != ctx.ticket
+                        or not self._allowed(client, cfg, ctx) or self.book.now() >= record.restore_until):
+                    raise ProtectionError("补登条件已变化，停止本轮准备")
                 if attempt:
                     raise ProtectionError("两次登录准备均失败")
                 notes.append("取得登录挑战前网络异常，稍后仅再准备一次")

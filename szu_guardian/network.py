@@ -643,6 +643,16 @@ class NetworkClient:
                 if decision is not None:
                     return decision
             if current.connected:
+                if not teaching and self.protection and (self.direct_route or self.recovery.journal.record.failures):
+                    # Reopen the same physical check used for a prior login
+                    # even if the ordinary health probe was unbound.
+                    if not self.direct_route:
+                        self._configure_direct(True)
+                    # A successful bound probe says nothing about the path
+                    # used by applications, even after a cold restart.
+                    partial = self._dormitory_guard(notes, connected=True)
+                    if partial is not None:
+                        return partial
                 return self._healthy(replace(
                     current, check_uu=not teaching or not self._owner_problem(status)
                 ), notes)
@@ -671,6 +681,12 @@ class NetworkClient:
             or any(device.ip != self.direct_route.source_ip for device in status.devices)
         ):
             return ConnectionResult(False, "认证失效信息与本机不符，不提交认证", notes=tuple(notes))
+        if not teaching and self.protection and not self.recovery.blocked(False):
+            # An application-only recovery can outlast the service cooldown.
+            # Do not log in on the strength of the failed bound probes alone.
+            usable = self._dormitory_guard(notes, connected=False)
+            if usable is not None:
+                return usable
         return self._attempt(config, notes, progress, refresh=False)
 
     def _healthy(self, result: ConnectionResult, notes: list[str]) -> ConnectionResult:
@@ -779,33 +795,44 @@ class NetworkClient:
                 self.protection.extra.after_attempt(self, self._settings, refresh, result)
         return self._send_attempt(config, notes, progress, refresh=refresh)
 
-    def _dormitory_wait(self, notes, reason, *, submitted=False):
-        # A service limit alone is not an outage. Use the same independent
-        # checks on the first response and each later blocked attempt.
-        available = False
-        if self.protection and self._can_submit():
-            report = self.protection.paths(self.direct_route, outage=True, regions=True)
-            notes.append(report.label())
-            if self._can_submit():
-                if report.good:
-                    self.recovery.recovered()
-                    available = True
-                    reason = "网络连接正常，国内直连与应用均已恢复。" + reason
-                # A portal redirect alone is not proof of a timed outage.
-                elif (report.routing and report.routing.verified
-                      and report.direct is report.app is Quality.DOWN):
-                    reason = "直连外网不可用，国内应用也未测通。" + reason
-                elif report.direct is Quality.UP or report.app is Quality.UP:
-                    available = True
-                    reason = report.label() + "。" + reason
-        return ConnectionResult(available, f"{reason}。{self.recovery.blocked(False)}",
-                                notes=tuple(notes), login_attempted=submitted, check_uu=False)
+    def _dormitory_guard(self, notes, *, connected, waiting="", submitted=False):
+        """Only two verified paths can end an outage. Either one vetoes login."""
+        suffix = f"。{waiting}。{self.recovery.blocked(False)}" if waiting else ""
+
+        def observe(available, message):
+            return ConnectionResult(available, message + suffix, notes=tuple(notes),
+                                    login_attempted=submitted, check_uu=False)
+
+        if not self.protection or not self._can_submit():
+            return observe(False, "未核实宿舍区国内访问，暂缓操作")
+        started = self.recovery.clock()
+        report = self.protection.paths(self.direct_route, outage=not connected, regions=True)
+        notes.append(report.label())
+        if not self._can_submit() or not 0 <= self.recovery.clock() - started <= 45:
+            return observe(False, "网络变化或复测超时，暂缓操作")
+        if report.good:
+            if connected and not waiting:
+                return None  # complete the caller's ordinary success handling
+            self.recovery.recovered()
+            return observe(True, "网络连接正常，国内直连与应用均已恢复")
+        if Quality.UP in (report.direct, report.app):
+            return observe(True, report.label() + "。尚未确认两路均恢复，保留现有连接")
+        if connected or Quality.PARTIAL in (report.direct, report.app):
+            return observe(False, report.label() + "。部分目标有响应，等待复测")
+        if waiting:
+            # A service limit or an ePortal redirect alone does not establish
+            # an outage for a user who explicitly selected the dormitory.
+            if (report.routing and report.routing.verified
+                    and report.direct is report.app is Quality.DOWN):
+                return observe(False, "直连外网不可用，国内应用也未测通")
+            return observe(False, report.label())
+        return None  # keep the ordinary ePortal decision and fixed endpoint
 
     def _send_attempt(self, config, notes, progress, *, refresh):
         state = self.recovery
         blocked = state.blocked(refresh)
         if blocked and config.zone == ZONE_DORMITORY and self.protection:
-            return self._dormitory_wait(notes, "未重新提交宿舍区认证")
+            return self._dormitory_guard(notes, connected=False, waiting="未重新提交宿舍区认证")
         if blocked or not self._can_submit():
             if refresh:
                 state.reset_evidence()
@@ -837,7 +864,8 @@ class NetworkClient:
             # return of Internet access is not proof of a successful login
             # and must not schedule a UU operation or reset the deadline.
             if not teaching:
-                return self._dormitory_wait(notes, "认证服务限流，未确认登录", submitted=self._submitted)
+                return self._dormitory_guard(notes, connected=False, waiting="认证服务限流，未确认登录",
+                                             submitted=self._submitted)
             return ConnectionResult(False, f"认证服务限流，已停止本轮操作。{state.blocked(refresh)}",
                                     notes=tuple(notes), login_attempted=self._submitted, check_uu=False)
         except LoginRefused:
@@ -875,6 +903,10 @@ class NetworkClient:
                 )
             verified = self.check_connection()
             if verified.connected:
+                if not teaching and self.protection:
+                    partial = self._dormitory_guard(notes, connected=True, submitted=self._submitted)
+                    if partial is not None:
+                        return partial
                 ownership = self._teaching_status(config, notes) if teaching else None
                 verified_owner = not teaching or not self._owner_problem(ownership)
                 state.recovered()

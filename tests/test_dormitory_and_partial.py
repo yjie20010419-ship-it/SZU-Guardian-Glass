@@ -19,7 +19,7 @@ def advice(lab):
 
 class DormitoryAndPartialTests(unittest.TestCase):
     def test_dormitory_expiry_keeps_eportal_only_and_obeys_pause_and_rate_limit(self):
-        for situation in ("ok", "rejected", "ambiguous", "already", "cancelled"):
+        for situation in ("ok", "direct_only", "rejected", "ambiguous", "already", "cancelled"):
             with self.subTest(situation=situation):
                 try:
                     lab = Lab(self)
@@ -45,8 +45,10 @@ class DormitoryAndPartialTests(unittest.TestCase):
                         reply = requests.Response()
                         reply.status_code = 403 if situation == "rejected" else 200
                         payload = {"result": 0, "msg": "already online"}
-                        if situation == "ok":
+                        if situation in ("ok", "direct_only"):
                             lab.direct = "ok"
+                            if situation == "ok":
+                                lab.app = "ok"
                             payload = {"result": 1, "msg": "认证成功"}
                         reply._content = ("callback(" + json.dumps(payload) + ")").encode()
                         reply._content_consumed = True
@@ -71,6 +73,8 @@ class DormitoryAndPartialTests(unittest.TestCase):
                     self.assertNotIn(lab.config.password, lab.summary())
                     self.assertNotIn(lab.config.username, lab.summary())
                     self.assertEqual("已自动重连" in lab.summary(), situation == "ok")
+                    if situation == "direct_only":
+                        self.assertIn("尚未确认两路均恢复", lab.summary())
                 finally:
                     self.doCleanups()
 
