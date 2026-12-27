@@ -137,10 +137,59 @@ class ExitRoutes:
         self.removed = not original.tunnel
         self.destinations = ()
         self.application = {}
+        self.observed = set()  # all addresses seen in this monitor pass, even if DNS rotates
         self.tunnel_routes = set()
         self.returned = set()
         self.physical_routes = {}
         self.verify(route, refresh=True, before=True)
+
+    def check_tunnel(self, tunnel, *, before):
+        original = self.old.tunnel
+        if (hasattr(tunnel, "binding") and tunnel.binding != getattr(original, "binding", None)):
+            raise ReleaseLost("虚拟网卡绑定发生变化，无法沿用原许可")
+        if (before and not same_tunnel(tunnel, original)
+                or tunnel and (self.removed or not same_tunnel(tunnel, original))):
+            raise ReleaseLost("虚拟网卡新增、换代或再次接管")
+        if not tunnel:
+            self.removed = True
+
+    def _destination(self, adapter, destination, tunnel, *, before, current):
+        addr = ipaddress.ip_address(destination)
+        fake = addr.version == 4 and addr in paths.FAKE_IP_NETWORK
+        if addr.is_multicast or not (addr.is_global or fake):
+            raise ReleaseLost("应用解析与原出口不符")
+        idx, gateway = win.best_route(destination)
+        if idx == self.old.physical:
+            if (fake and current or addr.version == 4 and gateway != adapter.gateway):
+                raise ReleaseLost("物理路由或虚拟地址不符")
+            # IPv4 already has a verified campus gateway. IPv6 next hops
+            # can differ by target. Compare each with its own prior sample.
+            key = addr.version, addr.packed
+            native = idx, ipaddress.ip_address(gateway)
+            if (native[1].version != addr.version
+                    or self.physical_routes.setdefault(key, native) != native):
+                raise ReleaseLost("同一目标的物理出口或下一跳已变化")
+            self.returned.add(destination)
+        elif idx and idx == tunnel:
+            key = (addr.version, gateway)
+            if (destination in self.returned or not before and key not in self.tunnel_routes):
+                raise ReleaseLost("检测到新的虚拟接管路由")
+            self.tunnel_routes.add(key)
+        else:
+            raise ReleaseLost("普通应用实际出口新增或归属不明")
+        return idx
+
+    def observe(self, route, tunnel, host, *, before):
+        """Consume the actual system answer once and check every route now."""
+        self.check_tunnel(tunnel, before=before)
+        ordinary = tuple(paths._app_addresses(host))
+        if not 1 <= len(ordinary) <= 16:
+            raise ReleaseLost("应用出口无法核实")
+        indices = {self._destination(route.adapter, address, tunnel, before=before, current=True)
+                   for address in ordinary}
+        self.observed.update(ordinary)
+        self.application[host] = ordinary
+        return indices
 
     def verify(self, route, *, refresh=False, before=False, observed=None):
         old, adapter = self.old, route.adapter
@@ -150,53 +199,27 @@ class ExitRoutes:
                 or win.best_route(old.portal, route.source_ip, old.physical)
                 != (old.physical, adapter.gateway)):
             raise ReleaseLost("原物理网卡、认证路由或网关发生变化")
-        if (before and not same_tunnel(tunnel, old.tunnel)
-                or tunnel and (self.removed or not same_tunnel(tunnel, old.tunnel))):
-            raise ReleaseLost("虚拟网卡新增、换代或再次接管")
-        if not tunnel:
-            self.removed = True
+        self.check_tunnel(tunnel, before=before)
 
         if refresh:
-            # Ask both resolvers. A bound campus route cannot tell us
-            # which interface the OS would use outside the manual proxy.
             selected = set()
             for host in paths.DOMESTIC:
                 physical = route.public_answers(host)
-                ordinary = paths._app_addresses(host)
-                if not physical or not ordinary or len(ordinary) > 16:
-                    raise ReleaseLost("应用出口无法核实")
+                if not physical:
+                    raise ReleaseLost("未确认原物理出口")
                 selected.update(physical)
-                selected.update(ordinary)
-                self.application[host] = tuple(ordinary)
+                self.observe(route, tunnel, host, before=before)
+                selected.update(self.application[host])
             self.destinations = tuple(sorted(selected))
         if not self.destinations:
             raise ReleaseLost("缺少实际出口依据")
-        for destination in self.destinations:
-            addr = ipaddress.ip_address(destination)
-            fake = addr.version == 4 and addr in paths.FAKE_IP_NETWORK
-            if addr.is_multicast or not (addr.is_global or fake):
-                raise ReleaseLost("应用解析与原出口不符")
-            idx, gateway = win.best_route(destination)
-            if idx == old.physical:
-                if (fake and refresh or addr.version == 4 and gateway != adapter.gateway):
-                    raise ReleaseLost("物理路由或虚拟地址不符")
-                # Only compare a destination with its own prior native
-                # observation. IPv6 next hops are not the IPv4 gateway.
-                # When a tunnel first disappears, learn the native path.
-                key = addr.version, addr.packed
-                native = idx, ipaddress.ip_address(gateway)
-                if (native[1].version != addr.version
-                        or self.physical_routes.setdefault(key, native) != native):
-                    raise ReleaseLost("同一目标的物理出口或下一跳已变化")
-                self.returned.add(destination)
-            elif idx and idx == tunnel:
-                key = (addr.version, gateway)
-                if (destination in self.returned or not before and key not in self.tunnel_routes):
-                    raise ReleaseLost("检测到新的虚拟接管路由")
-                self.tunnel_routes.add(key)
-            else:
-                raise ReleaseLost("普通应用实际出口新增或归属不明")
-        if not same_tunnel(win.tun_index(), tunnel):
+        # Include transient answers from both sides of the most recent
+        # application GETs. Never redo DNS after the final remote vote.
+        for destination in sorted(self.observed.union(self.destinations)):
+            self._destination(adapter, destination, tunnel, before=before, current=refresh)
+        final = win.tun_index()
+        self.check_tunnel(final, before=before)
+        if not same_tunnel(final, tunnel):
             raise ReleaseLost("核验期间虚拟出口发生变化")
         return tunnel
 

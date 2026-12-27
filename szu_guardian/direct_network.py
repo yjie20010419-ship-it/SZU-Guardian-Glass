@@ -472,7 +472,7 @@ def eportal_get(session, url, params, source, before_write):
         _pending_write.reset(token)
 
 
-Resolver = Callable[[str], str]
+Resolver = Callable[[str], str | tuple[str, ...]]
 
 
 def _resolving_connection(base: type, resolver: Resolver) -> type:
@@ -507,9 +507,21 @@ def _resolving_connection(base: type, resolver: Resolver) -> type:
                 raise NameResolutionError(
                     hostname, self, socket.gaierror(str(exc))
                 ) from exc
-            self._dns_host = address
+            # The application path can supply the full, unbound system
+            # answer in resolver order. Preserve TCP fallback, but do not
+            # perform a second hostname lookup with unverified addresses.
+            from urllib3.exceptions import ConnectTimeoutError
+            choices = address if isinstance(address, tuple) else (address,)
+            if not choices:
+                raise NameResolutionError(hostname, self, socket.gaierror("empty address set"))
             try:
-                return super()._new_conn()
+                for index, choice in enumerate(choices):
+                    self._dns_host = choice
+                    try:
+                        return super()._new_conn()
+                    except ConnectTimeoutError:  # includes NewConnectionError
+                        if index + 1 == len(choices):
+                            raise
             finally:
                 self._dns_host = hostname
 

@@ -18,12 +18,11 @@ from .models import (
     ZONE_DORMITORY,
     ZONE_OFFICE,
 )
+from .paths import DORMITORY_LOGIN_URL, Quality, portal_hint
 from .recovery import Recovery
 from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, login_reply
 from .safety import ProtectionError
 
-
-DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
 
 MICROSOFT_CHECK_URL = "http://www.msftconnecttest.com/connecttest.txt"
 MICROSOFT_CHECK_TEXT = "Microsoft Connect Test"
@@ -227,9 +226,10 @@ class NetworkClient:
                         and reply.text.strip() == MICROSOFT_CHECK_TEXT)
                         or (url != MICROSOFT_CHECK_URL and reply.status_code == 204)):
                     return "passed", reply
-                if (300 <= reply.status_code < 400
-                        and urlsplit(reply.headers["Location"]).hostname == "net.szu.edu.cn"):
-                    return "captive", reply
+                if 300 <= reply.status_code < 400:
+                    kind = portal_hint(urlsplit(reply.headers["Location"]))
+                    if kind in (Quality.DORM, Quality.TEACHING):
+                        return kind, reply
                 return "other", reply
             except requests.Timeout:
                 return "timeout", None
@@ -242,7 +242,10 @@ class NetworkClient:
         answers = self.direct_route.each_public(urlsplit(url).hostname, visit)
         # Any trustworthy success wins. Unclear answers beat a timeout
         # or portal redirect, preventing a false "every route is down".
-        for kind in ("passed", "other", "unknown", "captive"):
+        kinds = {kind for kind, _ in answers}
+        if "passed" not in kinds and {Quality.DORM, Quality.TEACHING} <= kinds:
+            raise requests.ConnectionError("同一站点出现不同认证入口")
+        for kind in ("passed", "unknown", "other", Quality.DORM, Quality.TEACHING):
             for result, response in answers:
                 if result == kind:
                     if response is None:
@@ -314,12 +317,12 @@ class NetworkClient:
                     errors.append(f"{label}返回 {response.status_code}")
                     if 300 <= response.status_code < 400:
                         location = urlsplit(response.headers.get("Location", ""))
-                        if location.hostname == "net.szu.edu.cn":
+                        hint = portal_hint(location)
+                        if hint is Quality.TEACHING:
                             unreachable += 1
                         if location.hostname == "172.30.255.42":
                             dormitory_portal = True
-                            if (not location.username and not location.password and location.scheme == "http"
-                                    and location.port == 801 and location.path == "/eportal/portal/login/"):
+                            if hint is Quality.DORM:
                                 clear_dorm += 1
             except (DirectNetworkError, OSError, ValueError) as exc:
                 # One failed DNS lookup (or an invalid/oversized answer
@@ -356,8 +359,8 @@ class NetworkClient:
 
     def _mark_submitted(self, after_pin=None) -> None:
         if self._released_login:
-            # New, independently expired session after a completed exit.
-            # Neither a stale 302 nor the old grant authorises today's GET.
+            # An ordinary automatic selection or new expiry after a completed
+            # exit must still agree with both paths before the first byte.
             status, dormitory = self._released_login
             current = self.check_connection()
             verdict = self.protection.extra.expired_after_release(
@@ -533,7 +536,10 @@ class NetworkClient:
                 raise
             if self.protection and self.protection.extra.incident:
                 from .remote_guard import inspection
+                from .windows_state import exit_watch
                 extra = self.protection.extra
+                extra.incident.routes.observed.clear()
+                monitored = exit_watch.set(extra.incident)
                 watch = inspection.set(extra.observe_system)
                 try:
                     result = self._check(config, progress_callback)
@@ -547,6 +553,7 @@ class NetworkClient:
                     raise
                 finally:
                     inspection.reset(watch)
+                    exit_watch.reset(monitored)
             else:
                 result = self._check(config, progress_callback)
             if result.connected and self.direct_route and not self.direct_route.current():
@@ -601,7 +608,9 @@ class NetworkClient:
                 if current.dormitory_portal or not current.all_unreachable or current.connected:
                     return self.protection.extra._finish("接入区域、入口或直连状态有变化，取消追加登录", notes)
                 config = replace(config, zone=ZONE_OFFICE)
-            elif spent and config.direct_mode:
+            elif (spent and config.direct_mode) or (self.protection and config.zone == ZONE_AUTO):
+                if not config.direct_mode:
+                    self._configure_direct(True)
                 current = self.check_connection()
                 decision = self.protection.extra.expired_after_release(self, config, status, notes, current)
                 if decision is not None:
@@ -616,9 +625,11 @@ class NetworkClient:
                 # A specific dormitory portal is evidence. An SRun
                 # rejection, certificate failure or timeout is not.
                 current = self.check_connection()
-                if current.dormitory_portal and not current.connected:
+                if current.dormitory_only:
                     config = replace(config, zone=ZONE_DORMITORY)
                     expired = False
+                elif not current.all_unreachable:
+                    return replace(current, check_uu=False)
         else:
             current = self.check_connection()
             if self.protection and self.recovery.extra_permitted and current.dormitory_portal:

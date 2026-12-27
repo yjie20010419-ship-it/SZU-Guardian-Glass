@@ -1,6 +1,7 @@
 """Read-only Windows snapshots. No WMI command lines, user names or packet data."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import ctypes as c
 from ctypes import wintypes as w
 from dataclasses import dataclass
@@ -75,25 +76,47 @@ def best_route(destination: str, source: str = "", index: int = 0) -> tuple[int,
     return interface, socket.inet_ntoa(row[48:52])
 
 
+# Installed only on the monitor thread during the live optional exit.
+# It sees each sample, including one which a later successful read replaces.
+exit_watch = ContextVar("guardian_exit_watch", default=None)
+
+
 class TunnelIndex(int):
     """Keep the interface extension data with this single GetIfEntry2 reading."""
-    def __new__(cls, index, luid, guid):
-        item = super().__new__(cls, index)
+    def __new__(cls, index, luid, guid, active=True):
+        # Preserve a known inactive adapter's identity without treating it
+        # as an active route. Plain 0 denotes the absence of this alias.
+        item = super().__new__(cls, index if active else 0)
         item.binding = (int(index), luid, bytes(guid))
         return item
 
     def __getnewargs__(self):
-        return self.binding
+        return (*self.binding, bool(self))
 
 
 def same_tunnel(actual, original):
     # Full binding, not just an interface index which the OS can reuse.
+    if not actual and not original and not (hasattr(actual, "binding") and hasattr(original, "binding")):
+        return True  # an inactive interface can disappear after orderly teardown
     return (actual == original and getattr(actual, "binding", None)
             == getattr(original, "binding", None))
 
 
 def tun_index() -> int:
     """Only the exact FlClash adapter. Never edit it or infer activity from a preference."""
+    incident = exit_watch.get()
+    try:
+        sample = _tunnel_sample()
+        if incident:
+            incident.routes.check_tunnel(sample, before=not incident.terminated)
+        return sample
+    except (OSError, ValueError):
+        if incident:
+            incident.revoked = incident.revoked or "虚拟网卡身份或状态已改变，停止本轮操作"
+        raise
+
+
+def _tunnel_sample() -> int:
     ip = dll("iphlpapi")
     lookup = api(ip, "ConvertInterfaceAliasToLuid", w.ULONG, w.LPCWSTR, c.c_void_p)
     luid = c.c_uint64()
@@ -113,7 +136,7 @@ def tun_index() -> int:
         raise OSError("虚拟网卡身份缺失")
     status = struct.unpack_from("<I", row, 1156)[0]
     if status in (2, 6, 7):
-        return 0
+        return TunnelIndex(index, luid.value, guid, active=False)
     if status != 1:
         raise OSError("暂不能确认虚拟网卡是否仍接管")
     return TunnelIndex(index, luid.value, guid)

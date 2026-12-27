@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import ipaddress
+from math import ceil
 import re
 import socket
 import sys
@@ -15,10 +16,12 @@ from urllib.parse import urlsplit
 import requests
 
 from .direct_network import DirectNetworkError, DirectRoute, FAKE_IP_NETWORK, _resolving_connection
+from .windows_state import exit_watch
 
 MS_HOST = "www.msftconnecttest.com"
 DOMESTIC = ("connectivitycheck.platform.hicloud.com", "wifi.vivo.com.cn")
 PORTAL = "net.szu.edu.cn"
+DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
 # The optional last-chance veto has to fit two consecutive application
 # connects and one header read, even when the physical probes run in parallel.
 VETO_CONNECT = 0.40
@@ -32,6 +35,19 @@ class Quality(Enum):
     PARTIAL = "部分可达"
     UNKNOWN = "未确认"
     PROXY_ERROR = "代理异常"
+    TEACHING = "教学区入口"
+    DORM = "宿舍区入口"
+
+
+def portal_hint(location):
+    """Identify only a known destination. Never use Location as a login URL."""
+    if location._replace(query="", fragment="").geturl() == DORMITORY_LOGIN_URL:
+        return Quality.DORM
+    if (location.scheme in ("http", "https") and location.hostname == PORTAL
+            and location.username is location.password is None
+            and location.port in (None, 443 if location.scheme == "https" else 80)):
+        return Quality.TEACHING
+    return Quality.UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -50,7 +66,7 @@ class Routing:
     tunnel_binding: tuple = field(init=False, repr=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "tunnel_binding", getattr(self.tunnel, "binding", ()))
+        object.__setattr__(self, "tunnel_binding", getattr(self.tunnel, "binding", ()) if self.tunnel else ())
 
     @property
     def verified(self):
@@ -94,6 +110,18 @@ class Diagnosis:
         return bool(self.routing and self.routing.verified and self.direct is Quality.DOWN
                     and (self.app is Quality.DOWN or self.app is Quality.PROXY_ERROR
                          and self.routing.intercepted))
+
+    def ordinary_outage(self, dormitory):
+        """Keep each portal separate from a silent target and a live path."""
+        if not self.routing or not self.routing.verified:
+            return False
+        if dormitory:
+            # A precise ePortal redirect was already required on the bound
+            # entry check. Two silent paths or matching redirects agree.
+            return self.direct is self.app and self.direct in (Quality.DORM, Quality.DOWN)
+        return (self.direct in (Quality.DOWN, Quality.TEACHING)
+                and (self.app in (Quality.DOWN, Quality.TEACHING)
+                     or self.app is Quality.PROXY_ERROR and self.routing.intercepted))
 
     @property
     def proxy_fault(self):
@@ -153,7 +181,17 @@ def inspect_routing(route: DirectRoute) -> Routing:
     tunnel = tun_index()
     interfaces = set()
     missing_dns = False
+    incident = exit_watch.get()
     for host in DOMESTIC:
+        if incident:
+            # Consume this answer and this GetBestRoute2 result, including
+            # IPv6 next hops. A later resolve cannot erase a conflicting read.
+            try:
+                interfaces.update(incident.routes.observe(route, tunnel, host, before=not incident.terminated))
+            except (OSError, TypeError, ValueError, AttributeError):
+                incident.revoked = incident.revoked or "新目标、网关或应用出口无法核实，停止追加恢复"
+                raise DirectNetworkError(incident.revoked) from None
+            continue
         try:
             answers = _app_addresses(host)
         except OSError:
@@ -193,7 +231,7 @@ def inspect_routing(route: DirectRoute) -> Routing:
     return routing
 
 
-def _observe_headers(session, url, proxy, app_address=None):
+def _observe_headers(session, url, proxy, app_address=None, deadline=None):
     """Remember a parsed status if the remaining headers time out.
 
     Requests normally exposes an identical ReadTimeout with or without
@@ -222,16 +260,26 @@ def _observe_headers(session, url, proxy, app_address=None):
                     partial.append(self.status)
                 raise
 
-    observed = type("ProbeConnection", (connection,), {"response_class": ProbeResponse})
-    local = type("ProbePool", (pool,), {"ConnectionCls": observed})
+    class ProbeConnection(connection):
+        response_class = ProbeResponse
+
+        def getresponse(self):
+            # urllib3 resets the read timeout after connection setup. For
+            # the optional exit veto, share one slot between both phases.
+            if deadline is not None:
+                self.timeout = min(self.timeout, max(.001, deadline - time.monotonic()))
+            return super().getresponse()
+
+    local = type("ProbePool", (pool,), {"ConnectionCls": ProbeConnection})
     manager.pool_classes_by_scheme = {**manager.pool_classes_by_scheme, scheme: local}
     return partial
 
 
 def _one(route: DirectRoute, routing: Routing, host: str, *, direct: bool, tls: bool,
-         veto_timeout: float | None = None, exit_veto=False, app_address=None):
+         veto_timeout: float | None = None, exit_veto=False, app_address=None, slot=None, regions=False):
     # New socket, DNS and headers on each check. A long-lived connection
     # can survive a FlClash pause. It cannot certify the new path.
+    deadline = time.monotonic() + slot if slot is not None else None
     suffix = "/connecttest.txt" if host == MS_HOST else "/generate_204"
     url = ("https://" if tls else "http://") + host + suffix
     port = 0 if direct else routing.proxy_for(host)
@@ -242,7 +290,7 @@ def _one(route: DirectRoute, routing: Routing, host: str, *, direct: bool, tls: 
         session.trust_env = False
         if port:
             session.proxies = {scheme: f"http://127.0.0.1:{port}" for scheme in ("http", "https")}
-        partial = _observe_headers(session, url, session.proxies.get("http"), app_address)
+        partial = _observe_headers(session, url, session.proxies.get("http"), app_address, deadline)
         try:
             with session.get(url, allow_redirects=False, stream=True, timeout=timeout,
                              headers={"Connection": "close", "Cache-Control": "no-store, no-cache"}) as reply:
@@ -257,6 +305,8 @@ def _one(route: DirectRoute, routing: Routing, host: str, *, direct: bool, tls: 
                     return Quality.UP
                 if not tls and 300 <= reply.status_code < 400:
                     link = urlsplit(reply.headers.get("Location", ""))
+                    if regions:
+                        return portal_hint(link)
                     if link.hostname == PORTAL and link.scheme in ("http", "https"):
                         return Quality.DOWN
                 if port and reply.status_code in (502, 503, 504):
@@ -286,14 +336,29 @@ def _one(route: DirectRoute, routing: Routing, host: str, *, direct: bool, tls: 
         return Quality.UNKNOWN
     if None in outcomes:
         return None
+    if regions:
+        return _region_outcome(outcomes)
     return Quality.DOWN if all(answer is Quality.DOWN for answer in outcomes) else Quality.UNKNOWN
 
 
-def _provider(route, routing, host, direct):
-    secure = _one(route, routing, host, direct=direct, tls=True)
+def _targets(routing, host, direct):
+    # Capture on the caller thread, before dispatch to an isolated worker.
+    # A manual proxy still resolves the remote host; never bypass it.
+    incident = exit_watch.get()
+    if not incident or direct or routing.proxy_for(host):
+        return None
+    addresses = incident.routes.application.get(host)
+    if not addresses:
+        incident.revoked = "缺少已核实的应用目标，停止追加恢复"
+        raise DirectNetworkError(incident.revoked)
+    return addresses
+
+
+def _provider(route, routing, host, direct, addresses=None):
+    secure = _one(route, routing, host, direct=direct, tls=True, app_address=addresses)
     if secure is Quality.UP:
         return [secure]
-    return [secure, _one(route, routing, host, direct=direct, tls=False)]
+    return [secure, _one(route, routing, host, direct=direct, tls=False, app_address=addresses)]
 
 
 def _quality(responses):
@@ -309,10 +374,24 @@ def _quality(responses):
 
 
 def probe(route: DirectRoute, routing: Routing, *, direct: bool) -> Quality:
-    return _quality([result for host in DOMESTIC for result in _provider(route, routing, host, direct)])
+    return _quality([result for host in DOMESTIC
+                     for result in _provider(route, routing, host, direct, _targets(routing, host, direct))])
 
 
-def _both_paths(route, routing, *, outage=False):
+def _region_outcome(responses):
+    # A silent DNS alternative is neutral. Never collapse competing
+    # redirects, an unfamiliar answer or a reachable site to a failure.
+    heard = set(responses) - {Quality.DOWN}
+    if Quality.PARTIAL in heard:
+        return Quality.PARTIAL
+    if heard & {Quality.TEACHING, Quality.DORM}:
+        if Quality.UP in heard:
+            return Quality.PARTIAL
+        return heard.pop() if len(heard) == 1 else Quality.UNKNOWN
+    return _quality(responses)
+
+
+def _both_paths(route, routing, *, outage=False, regions=False):
     # A separate bounded task per path/provider. Each owns its connections.
     # A slow proxy must not serialize or suppress physical evidence.
     if outage:
@@ -320,7 +399,8 @@ def _both_paths(route, routing, *, outage=False):
         # sequential fallback, with a dedicated socket per attempt. In
         # healthy rounds HTTPS success still avoids the extra requests.
         with ThreadPoolExecutor(max_workers=4 * len(DOMESTIC), thread_name_prefix="guardian-web") as pool:
-            work = {(direct, host, tls): pool.submit(_one, route, routing, host, direct=direct, tls=tls)
+            work = {(direct, host, tls): pool.submit(_one, route, routing, host, direct=direct, tls=tls,
+                                                     regions=regions, app_address=_targets(routing, host, direct))
                     for host in DOMESTIC for direct in (True, False) for tls in (True, False)}
             def outcomes(direct):
                 for host in DOMESTIC:
@@ -329,9 +409,11 @@ def _both_paths(route, routing, *, outage=False):
                     yield secure
                     if secure is not Quality.UP:
                         yield plain
-            return tuple(_quality(list(outcomes(direct))) for direct in (True, False))
+            reduce_path = _region_outcome if regions else _quality
+            return tuple(reduce_path(list(outcomes(direct))) for direct in (True, False))
     with ThreadPoolExecutor(max_workers=2 * len(DOMESTIC), thread_name_prefix="guardian-web") as pool:
-        work = {direct: [pool.submit(_provider, route, routing, host, direct) for host in DOMESTIC]
+        work = {direct: [pool.submit(_provider, route, routing, host, direct,
+                                     _targets(routing, host, direct)) for host in DOMESTIC]
                 for direct in (True, False)}
         return tuple(_quality([quality for future in work[direct] for quality in future.result()])
                      for direct in (True, False))
@@ -353,7 +435,7 @@ def _wire_samples(route, expected, offline, veto_timeout=None):
     # existing pinned answers. Each worker owns its own sockets and headers.
     with ThreadPoolExecutor(max_workers=len(variants), thread_name_prefix="guardian-path") as pool:
         work = [(direct, pool.submit(_one, route, routing, host, direct=direct, tls=tls,
-                                     veto_timeout=veto_timeout))
+                                     veto_timeout=veto_timeout, app_address=_targets(routing, host, direct)))
                 for host, direct, tls in variants]
         answers = [(direct, future.result()) for direct, future in work]
     if not route.current() or inspect_routing(route) != routing or not 0 <= time.monotonic() - start <= 20:
@@ -378,7 +460,14 @@ def final_paths(route: DirectRoute, expected: Diagnosis, *, offline: bool) -> bo
     return all(_expected_failure(direct, outcome, expected) for direct, outcome in answers)
 
 
-def application_returned(route: DirectRoute, routes) -> bool:
+@dataclass(frozen=True)
+class AppWindow:
+    old: Routing
+    application: dict = field(repr=False)
+    deadline: float
+
+
+def application_returned(route: DirectRoute, routes: AppWindow) -> bool | None:
     """A bounded app-only recovery veto after the full two-path measurement."""
     if not route.current() or not route.fresh_answers(DOMESTIC):
         return True
@@ -395,12 +484,25 @@ def application_returned(route: DirectRoute, routes) -> bool:
         if not targets or len(targets) > 16:
             return True
         jobs.extend((host, tls, address) for address in targets for tls in (True, False))
-    with ThreadPoolExecutor(max_workers=min(12, len(jobs)), thread_name_prefix="guardian-app") as pool:
+    # Budget *all* waves after the portal read, including TCP setup and
+    # header wait. Reserve headroom for the joins. Never truncate a DNS
+    # answer or treat an unfinished batch as evidence of a failed path.
+    available = routes.deadline - time.monotonic() - .15
+    waves = int(available / .74)
+    if waves < 1:
+        return None
+    workers = min(len(jobs), max(12, ceil(len(jobs) / waves)))
+    if workers > 32:
+        return None
+    slot = available / ceil(len(jobs) / workers)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guardian-app") as pool:
         work = [pool.submit(_one, route, expected, host, direct=False, tls=tls, app_address=address,
-                            veto_timeout=VETO_CONNECT, exit_veto=True) for host, tls, address in jobs]
+                            veto_timeout=VETO_CONNECT, exit_veto=True, slot=slot) for host, tls, address in jobs]
         observations = [job.result() for job in work]
-    return (not route.current() or any(result not in (None, Quality.DOWN, Quality.PROXY_ERROR)
-                                        for result in observations))
+    if not route.current() or any(result not in (None, Quality.DOWN, Quality.PROXY_ERROR)
+                                  for result in observations):
+        return True
+    return False if time.monotonic() <= routes.deadline else None
 
 
 def recovery_seen(route: DirectRoute, expected: Diagnosis, *, offline: bool, timeout: float) -> bool:
@@ -420,12 +522,12 @@ def recovery_seen(route: DirectRoute, expected: Diagnosis, *, offline: bool, tim
     return False
 
 
-def diagnose(route: DirectRoute, *, outage=False) -> Diagnosis:
+def diagnose(route: DirectRoute, *, outage=False, regions=False) -> Diagnosis:
     begin = time.monotonic()
     try:
         route.validate_campus(DOMESTIC)
         before = inspect_routing(route)
-        direct, app = _both_paths(route, before, outage=outage)
+        direct, app = _both_paths(route, before, outage=outage, regions=regions)
         if route.current() and inspect_routing(route) == before and 0 <= time.monotonic() - begin <= 45:
             return Diagnosis(direct, app, before)
     except (OSError, ValueError, AttributeError, requests.RequestException):

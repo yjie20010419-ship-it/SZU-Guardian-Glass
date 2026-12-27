@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from . import flclash_exit as windows, proxy_cleanup, windows_state as win
 from .models import AppConfig, ZONE_AUTO, ZONE_OFFICE
 from .network import ConnectionResult
-from .paths import Diagnosis, Quality, VETO_CONNECT, application_returned, final_paths, recovery_seen
+from .paths import AppWindow, Diagnosis, Quality, VETO_CONNECT, application_returned, final_paths, recovery_seen
 from .remote_guard import Activity, inspection
 from .safety import EXTRA_STAGES, EXTRA_WINDOW, ProtectionError
 from .srun import SrunStatus
@@ -232,18 +232,18 @@ class ExtraRound:
         return self._result("首轮重登已确认，国内应用多站仍不通。下一轮复核远控和 FlClash 后再决定是否退出", notes)
 
     def expired_after_release(self, client, cfg, status, notes, current, *, at_wire=False):
-        """A spent exit cannot turn stale offline replies into a new login.
+        """Guard a new ordinary expiry after an exit or in automatic mode.
 
-        Re-probe even after a restart. A *new* real outage may still take
-        the ordinary offline path with the shared quota, never this ticket.
+        No old action ticket is used. Recheck both paths even after restart
+        and keep each path's redirect evidence until the first byte.
         """
         route = client.direct_route
-        if not route or not cfg.direct_mode:
+        if not route:
             return self._result("未确认真实校园出口，等待重新检测", notes)
         started = self.state.clock()
         if not at_wire:
             client._fresh_sessions()
-        report = self.flow.paths(route, outage=True)
+        report = self.flow.paths(route, outage=True, regions=cfg.zone == ZONE_AUTO)
         notes.append(report.label())
         if (client.cancelled() or not route.current() or not 0 <= self.state.clock() - started <= 45):
             return self._result("复核期间已暂停、换网或超时，等待重新检测", notes)
@@ -251,7 +251,7 @@ class ExtraRound:
             self.state.recovered()
             return ConnectionResult(True, "网络连接正常，国内直连与应用均已复测通过。认证页仍显示离线，暂不登录",
                                     notes=tuple(notes), check_uu=False)
-        if not report.down:
+        if not report.ordinary_outage(current.dormitory_only):
             available = report.app is Quality.UP or report.direct is Quality.UP
             return ConnectionResult(available, report.label() + "。未确认新的整体断网，暂不登录",
                                     notes=tuple(notes), check_uu=False)
@@ -265,8 +265,11 @@ class ExtraRound:
                 with route.session() as session:
                     latest = SrunClient(cfg.username, cfg.password, session,
                                         expected_ip=route.source_ip).status()
-            except RateLimited:
-                raise
+            except RateLimited as limit:
+                # ConnectionError can be wrapped as an ordinary transport
+                # failure by urllib3. Persist here, before it leaves send().
+                self.state.defer_auth(limit.seconds)
+                return self._result("提交前认证服务限流，已停止登录并保留冷却", notes)
             except (OSError, requests.RequestException, ValueError):
                 return self._result("提交前无法确认认证状态，等待下一次检测", notes)
         else:
@@ -309,9 +312,10 @@ class ExtraRound:
         if self.state.clock() - end > 1:
             # A slow ownership check can hide a just-restored application
             # route. Only the app has to be down after a verified pair.
-            if application_returned(route, i.routes):
+            observed = application_returned(route, AppWindow(i.original, i.routes.application, end + 3))
+            if observed:
                 return self._finish("应用已响应或状态变化，不结束 FlClash", notes)
-            if not 0 <= self.state.clock() - end <= 3:
+            if observed is None or not 0 <= self.state.clock() - end <= 3:
                 return self._result("复核用时过长，保留代理，等待下一次新观察", notes)
         if self.flow.remote.confirm() is not Activity.IDLE:
             return self._result(self.flow.remote.reason + "，暂缓退出 FlClash", notes)
