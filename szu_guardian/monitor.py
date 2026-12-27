@@ -382,6 +382,8 @@ class MonitorController:
             if wait_reason == "stop" or self._stop_event.is_set():
                 break
             if wait_reason == "resume":
+                with self._lock:
+                    self._manual = None
                 interrupted = bool(self.flow and self.flow.extra.incident)
                 if self.flow:
                     self.flow.invalidate()
@@ -458,14 +460,13 @@ class MonitorController:
                 return "interval"
 
             wait_started = time.time()
-            if self._wake_event.wait(
-                min(self.WAIT_SLICE_SECONDS, remaining)
-            ):
-                return "manual"
-
-            # Windows may suspend the thread while the Event wait is pending.
-            # A wall-clock gap larger than one wait slice indicates that the
-            # machine likely resumed; refresh the network client immediately.
+            signaled = self._wake_event.wait(min(self.WAIT_SLICE_SECONDS, remaining))
+            if self._stop_event.is_set():
+                return "stop"
+            # A wakeup (including Check now) can coincide with a gap.
+            # Measure this one wait, not total idle time or lock duration.
             if time.time() - wait_started >= self.RESUME_GAP_SECONDS:
                 return "resume"
+            if signaled:
+                return "manual"
         return "stop"

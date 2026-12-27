@@ -17,7 +17,35 @@ class ObservationsInterrupted(TestCase):
                 finally:
                     self.doCleanups()
 
-    def exercise(self, stage):
+    def test_check_now_wakeup_cannot_hide_an_interrupted_wait(self):
+        for stage in ("watch", "closing", "cleanup", "retry", "armed", "normal"):
+            with self.subTest(stage=stage):
+                try:
+                    self.exercise(stage, signal=True)
+                finally:
+                    self.doCleanups()
+
+    def test_one_wait_slice_classifies_stop_then_gap_then_signal(self):
+        for elapsed, signaled, stopped, expected in (
+            (15, True, False, "manual"), (29.95, True, False, "manual"),
+            (30, True, False, "resume"), (30, False, False, "resume"),
+            (31, True, True, "stop"), (31, False, True, "stop"),
+        ):
+            with self.subTest(elapsed=elapsed, signaled=signaled, stopped=stopped):
+                wall = [0.]
+                ctl = monitor.MonitorController(lambda event: None, clock=lambda: wall[0])
+                def one(timeout):
+                    self.assertEqual(timeout, 15)
+                    wall[0] += elapsed
+                    if stopped:
+                        ctl._stop_event.set()
+                    return signaled
+                with patch.object(monitor, "time", SimpleNamespace(time=lambda: wall[0])), (
+                    patch.object(ctl._wake_event, "wait", one)
+                ):
+                    self.assertEqual(ctl._wait_until_next_check(31), expected)
+
+    def exercise(self, stage, signal=False):
         d = Desktop(self)
         lab = d.lab
         d.on_close = d.leave_proxy
@@ -34,7 +62,8 @@ class ObservationsInterrupted(TestCase):
                 return "stop"
             current = lab.state.journal.record.extra
             gap = 0
-            if not fired and current == ("closing" if stage == "normal" else stage):
+            selected = not fired and current == ("closing" if stage == "normal" else stage)
+            if selected:
                 fired = True
                 prefix.extend(lab.actions)
                 # Identical total wall gap. Only the interrupted Event.wait
@@ -44,6 +73,11 @@ class ObservationsInterrupted(TestCase):
 
             def advance(timeout):
                 lab.clock.sleep(gap or timeout)
+                if selected and signal:
+                    with patch.object(ctl, "_thread", SimpleNamespace(is_alive=lambda: True)):
+                        ctl.check_now()
+                    self.assertTrue(ctl._wake_event.is_set())
+                    return True
                 return False
 
             with patch.object(monitor, "time", new=SimpleNamespace(time=lab.clock)), (
@@ -69,4 +103,18 @@ class ObservationsInterrupted(TestCase):
             lab.restart()
             lab.run(4)
             self.assertEqual(lab.actions, prefix)
+            if signal and stage == "closing":
+                # After a confirmed recovery and cooldown a genuinely new
+                # expiry still uses only the independent ordinary login.
+                # The fixture owner has independently removed the stale proxy.
+                d.release()
+                lab.direct = lab.app = "ok"
+                self.assertTrue(lab.tick().connected)
+                self.assertEqual(lab.state.journal.load().campus, "ready")
+                lab.clock.sleep(900)
+                lab.online = False
+                lab.direct = lab.app = "timeout"
+                lab.ordinary = {"error": "ok"}
+                lab.tick()
+                self.assertEqual(lab.actions, prefix + ["ordinary"])
         self.assertFalse(lab.violations)
