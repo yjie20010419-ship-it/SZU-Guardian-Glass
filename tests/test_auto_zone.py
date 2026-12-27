@@ -85,6 +85,8 @@ class AutoRegionTests(TestCase):
                 seen.append((bool(on_wire), role, answer))
                 if answer == "up":
                     return response(204)
+                if answer == "gateway":
+                    return response(502)
                 if answer:
                     return response(302, answer)
             return lab.send(session, request, **kw)
@@ -105,6 +107,13 @@ class AutoRegionTests(TestCase):
         for history in ("clean", "spent", "restart"):
             for first, last, action in (
                 (ALL_D, None, "dorm"), (ALL_T, None, "ordinary"), (D, None, "dorm"),
+                ((ALL_D[0], ALL_D[1], D[2]), None, "dorm"),
+                ((ALL_D[0], D[1], ALL_D[2]), None, "dorm"),
+                (ALL_D, (ALL_D[0], ALL_D[1], D[2]), "dorm"),
+                (ALL_D, (ALL_D[0], D[1], ALL_D[2]), "dorm"),
+                ((ALL_D[0], D[1], (DORM, OFFICE)), None, None),
+                (ALL_D, (ALL_D[0], D[1], (DORM, UNKNOWN)), None),
+                (ALL_D, (ALL_D[0], ALL_D[1], ("gateway", None)), None),
                 (((DORM, OFFICE, None), D[1], D[2]), None, None),
                 ((D[0], D[1], (OFFICE, OFFICE)), None, None),
                 ((T[0], T[1], (DORM, DORM)), None, None),

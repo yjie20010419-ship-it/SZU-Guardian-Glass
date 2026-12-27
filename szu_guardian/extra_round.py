@@ -599,5 +599,8 @@ class ExtraRound:
             # verified dual-path recovery can release read-only monitoring.
             self.book.update(campus="ready" if result and result.connected else "verify",
                              extra="spent", extra_until=0)
-            self.cancel()
+            # Let the enclosing monitor report the precise cause of a
+            # terminal veto before discarding this in-memory incident.
+            if not i or not i.revoked:
+                self.cancel()
             self.state.reset_evidence()

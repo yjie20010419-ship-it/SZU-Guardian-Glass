@@ -364,6 +364,19 @@ def remote_desktop() -> bool:
     if not enum(None, 0, 1, c.byref(rows), c.byref(count)) or not count.value:
         raise OSError("桌面会话清单不完整")
     try:
+        # Only the optional exit has an original interactive owner. Its
+        # process and HKCU can survive fast user switching. Reuse this
+        # very WTS table; don't collect users or infer a switch from a
+        # locked desktop, a background session or a disconnected bystander.
+        incident = exit_watch.get()
+        if incident:
+            own = incident.target.instance[3]
+            own_states = [rows[n].state for n in range(count.value) if rows[n].session == own]
+            other_active = any(rows[n].session not in (0, own) and rows[n].state == 0 for n in range(count.value))
+            if other_active and 4 in own_states:  # WTSActive elsewhere, WTSDisconnected here
+                incident.revoked = incident.revoked or "已检测到交互会话切换，原许可失效"
+            elif other_active and not own_states:
+                incident.revoked = incident.revoked or "无法核实原交互会话，停止本轮操作"
         for i in range(count.value):
             row = rows[i]
             if not row.session or row.state not in (0, 1, 2, 3):

@@ -382,15 +382,26 @@ class MonitorController:
             if wait_reason == "stop" or self._stop_event.is_set():
                 break
             if wait_reason == "resume":
+                interrupted = bool(self.flow and self.flow.extra.incident)
                 if self.flow:
                     self.flow.invalidate()
+                    if interrupted:
+                        # This live opportunity requires uninterrupted
+                        # observation. A journal never recreates it. Cancel
+                        # any still-unsent paired continuation separately.
+                        self.flow.extra.cancel()
+                        try:
+                            self.flow.abandon()
+                        except ProtectionError:
+                            self._report_cancel("取消补登未保存，恢复读写后会先取消，期间不自动补登")
                 self.recovery.reset_evidence()
                 uu_restart_owed = False
                 client = self._client()
                 self._emit(
                     MonitorEvent(
                         "checking",
-                        "检测到系统从休眠恢复，正在重新建立直连…",
+                        ("守护等待中断，已撤销本轮附加恢复，正在重新核对网络…" if interrupted
+                         else "守护等待中断，正在重新建立直连…"),
                         "warning",
                     )
                 )

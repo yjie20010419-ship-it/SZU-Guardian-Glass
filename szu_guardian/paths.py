@@ -117,8 +117,10 @@ class Diagnosis:
             return False
         if dormitory:
             # A precise ePortal redirect was already required on the bound
-            # entry check. Two silent paths or matching redirects agree.
-            return self.direct is self.app and self.direct in (Quality.DORM, Quality.DOWN)
+            # entry check. In region mode DOWN means only timeouts. A silent
+            # path does not contradict an exact redirect on the other one.
+            allowed = (Quality.DORM, Quality.DOWN)
+            return self.direct in allowed and self.app in allowed
         return (self.direct in (Quality.DOWN, Quality.TEACHING)
                 and (self.app in (Quality.DOWN, Quality.TEACHING)
                      or self.app is Quality.PROXY_ERROR and self.routing.intercepted))
@@ -381,6 +383,8 @@ def probe(route: DirectRoute, routing: Routing, *, direct: bool) -> Quality:
 def _region_outcome(responses):
     # A silent DNS alternative is neutral. Never collapse competing
     # redirects, an unfamiliar answer or a reachable site to a failure.
+    if not responses:
+        return Quality.UNKNOWN
     heard = set(responses) - {Quality.DOWN}
     if Quality.PARTIAL in heard:
         return Quality.PARTIAL

@@ -548,7 +548,8 @@ class NetworkClient:
                     if state.extra_permitted:
                         extra.conclude_poll(result)
                 except (OSError, ValueError, ProtectionError, requests.RequestException):
-                    if extra.incident and extra.book.record.extra in ("watch", "closing", "cleanup", "retry", "armed", "sent"):
+                    if extra.incident and (extra.incident.revoked or extra.book.record.extra in
+                                           ("watch", "closing", "cleanup", "retry", "armed", "sent")):
                         return extra._finish(extra.incident.revoked or "未核实当前网络或代理状态", [])
                     raise
                 finally:
