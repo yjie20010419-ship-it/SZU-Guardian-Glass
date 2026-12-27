@@ -1,34 +1,83 @@
-# 离线测试与构建自检
+# 离线测试与构建核对
 
-测试使用模拟的时钟、网络响应、账号、网卡、进程及连接表。无需真实校园网账号，也不需要手动断网、登出或重启 UU 远程。涉及 Windows 的检查应在 64 位 Windows 上运行。
+适用于 Windows x64。以下脚本只用合成数据。真实外网、校园网门户、网卡、代理、UU、远控和时钟由替身提供。测试会在临时目录使用真实 Windows 加密接口保护演示数据，也会运行本机 Qt 离屏界面和专用临时名称的单实例测试。无需填写真实账号。
 
-## 在源码目录运行测试
+## 复现方法
 
-安装 [README](README.md) 中的构建依赖后，可在 PowerShell 运行以下命令。
-
-```powershell
-.\.venv-build\Scripts\python.exe -B -m unittest discover -s tests -v
-```
-
-| 测试文件 | 重点检查 |
-| --- | --- |
-| `test_recovery.py` | 短暂波动、长时间断网、认证已失效、已在线回复、外网复测、限频、拒绝与恢复 |
-| `test_guarded_routes.py`、`test_direct_network.py` | 物理网卡、DNS、网关、代理返回的虚拟地址、认证目标与证书校验 |
-| `test_uu_interlock.py`、`test_uu_generations.py` | 正在使用的连接、迟到的新连接、进程号复用、查询不全、超时与取消 |
-| `test_cache_and_instance.py` | 同时启动时保护新解压目录，测试实例用独立的临时名称通信 |
-
-## 检查打包后的界面
-
-构建后，可以用 `--ui-smoke` 在临时目录渲染六个演示页面。这个模式会跳过正常的登录和监控启动流程。请在单独的 PowerShell 窗口中执行，以免临时环境变量影响其他命令。
+在源码根目录打开单独的 PowerShell 窗口，先准备好 [README](README.md) 中的 Python 环境。精确复现依赖版本时可使用 `requirements-lock.txt`。构建用 Python 3.14、PyInstaller 6、PySide6。若依赖已安装，下列步骤不需下载。
 
 ```powershell
-$preview = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $preview | Out-Null
+$py = (Resolve-Path .\.venv-build\Scripts\python.exe).Path
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tempRoot | Out-Null
+$env:TMP = $env:TEMP = $tempRoot
+$env:APPDATA = $env:LOCALAPPDATA = $tempRoot
+$env:SZU_GUARDIAN_CACHE = $env:SZU_GUARDIAN_DATA_DIR = $tempRoot
 $env:QT_QPA_PLATFORM = 'offscreen'
-$env:SZU_GUARDIAN_CACHE = $preview
-$env:SZU_GUARDIAN_DATA_DIR = $preview
-& .\dist\SZU-Guardian-Glass.exe --ui-smoke $preview | Out-Null
-Get-ChildItem -LiteralPath $preview -Filter '*.png'
+$env:PYTHONNOUSERSITE = '1'
+& $py -X utf8 -B -m unittest discover -s tests -v
+if ($LASTEXITCODE) { throw 'Tests failed' }
+& $py -I -X utf8 -B tests\offline_timeline.py
+& $py -I -X utf8 -B tests\offline_timeline.py --matrix
 ```
 
-模拟测试能检查何时尝试登录、何时跳过和怎样判断恢复。它无法证明校园网认证服务一定会刷新已在线的会话，也无法消除最后一次查连接到系统停止程序之间的短暂间隔。
+`tests/guard_lab.py` 调用实际的 `MonitorController._run_loop`。检测、状态解析、连续计时、请求构造、写入前检查、重登和持久化都走产品代码。替身拦截真实连接、进程和系统设置的写操作。并发探测按最慢任务计算虚拟耗时，另有十路线程同时进入的检查。时序脚本给出每轮时间、下一次等待、原始输入经实际远控判定器得到的结果、注销与登录次数。
+
+## 五分钟如何计时
+
+从故障发生的那一刻开始，计入到下次检查的等待，直到模拟网络层实际收到配对登录。独立验网另列。下表单位为秒。除标明轮中的行外，故障都紧跟上一次健康巡检完成。仍使用运行中的 UU 待机输入，自动重启 UU 的调用次数为零。
+
+| 合成场景 | 首轮异常完成 | 普通刷新 | 本机注销 | 确认离线 | 配对登录 | 两路验证 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 目标立即失败，门户 0.25 秒 | 45.73 | 106.85 | 144.98 | 146.48 | 149.09 | 152.30 |
+| 直连连接等 3 秒，应用等 2.5 秒 | 57.23 | 126.35 | 183.98 | 185.48 | 190.59 | 193.80 |
+| 已连接但等不到响应头 | 64.23 | 137.35 | 205.98 | 207.48 | 213.59 | 216.80 |
+| 双地址均超时，应用逐个连接 | 59.73 | 133.85 | 198.98 | 200.48 | 208.09 | 211.30 |
+| 首地址超时、次地址慢读，离线状态每次 1.2 秒 | 70.43 | 151.10 | 232.73 | 235.03 | 247.84 | 250.60 |
+| 慢门户，只有第 3、5 轮快速返回 | 75.45 | 158.27 | 241.62 | 244.64 | 254.77 | 260.32 |
+| 健康轮中途断网，持续慢门户与慢读 | 75.80 | 158.62 | 253.37 | 256.39 | 269.82 | 275.37 |
+| 双地址，次地址连接耗时 2.4 秒再等响应，门户 0.95 秒 | 76.73 | 164.15 | 264.08 | 266.98 | 282.19 | 287.50 |
+| 只在补登准备时首次查询慢至 1.2 秒 | 72.43 | 154.60 | 239.73 | 240.93 | 251.24 | 254.00 |
+| 只在注销准备时首次查询慢至 1.2 秒 | 72.43 | 154.60 | 240.83 | 242.03 | 251.24 | 254.00 |
+| 注销前两次查询都慢至 1.2 秒 | 72.43 | 154.60 | 242.73 | 243.93 | 253.14 | 255.90 |
+| 每次身份查询均为 1.2 秒，其他门户响应 0.1 秒 | 71.63 | 153.40 | 241.33 | 243.63 | 256.44 | 261.40 |
+| 健康轮中断网，所有门户响应 1.2 秒，次地址连接 2.4 秒 | 77.82 | 165.99 | 269.22 | 272.62 | 290.13 | 296.19 |
+
+- 健康轮最多等 45 秒，已经花在慢检查上的时间会计入下一次调度。连续故障按最近有效样本计算还需等待的时长，满 60 秒且至少 3 次才普通刷新。复测全断后再等满 20 秒，重新取证。早到的点击和检查不能靠旧结果获得授权。
+- 慢门户样例的每次门户响应耗时 1.01 秒，直连先等 2.8 秒再读 5 秒，分路检查先等 2.3 秒再读 3.5 秒，每次写入另计 20 毫秒。双地址首个连接超时，次个成功连接后读取超时。应用逐个尝试，物理直连同时尝试两个地址。
+- `--matrix` 组合三组延时、三个起点和四轮各自的快慢选择，共 144 种调度。每次正确的离线查询另设为 1.2 秒。144 组均经过四轮故障检查。矩阵中最慢一组第 284.58 秒提交登录，第 289.89 秒完成验网。表中最后一行是矩阵外额外加压的例子。第一轮是健康巡检，后续四轮分别作三次故障检查及一次独立重登复核。另测上一轮有风险、持续远控、迟到回包和真正的超时。
+- 注销前和补登前各做一次完整的国内探测，每次都在探测前后查验身份。入口、两次状态查询、两路探测、路由、远控和落盘合计上限仍为 16 秒。最后一次身份读取最多 3 秒，从发起该读取到提交最多 4 秒。若末次查询超过 1 秒，在原时限内对两路追加并行新连接，单次连接最多 0.40 秒，响应头最多 0.50 秒。注销前至少留出 1.42 秒，包含两个应用地址的连接、一次读取和 0.12 秒余量。如果时间不足，保留会话，稍后重新取证。已确认离线时，按剩余时间分配短检查。短检查超时不会增加断网证据。已见 204 状态行但响应头不完整时暂缓，也不算验证成功。超过探测时限才出现的响应仍可能看不到。查询丢失、应用恢复、换路、会话更换或远控接入的单独反例都要求停止。网络、认证和本机系统的检查无法做到同一瞬间完成，最后一项观测后仍有短暂变化的可能。
+- 注销前先估算能否安全补登。预估用时等于入口读取、一次完整路径复测、两次身份读取中较慢的一次和最后 4 秒的合计。最后 4 秒已包含第二次身份读取、可能新增的短探测、出口、远控和保存记录。例子中入口用 5.75 秒，路径用 5.89 秒，身份读取用 0.992 秒，合计 16.632 秒。超过 16 秒时保留原会话，不扣注销额度。30 秒后只重查一次，若条件好转才继续。这类多项接近上限的场景可能超过 5 分钟。
+- 限额、最近远控、保护记录异常、身份不明、用户暂停、网络变化和权限不足的情况优先保护连接。适用条件不成立时可能超过 5 分钟，甚至不发请求。已经注销的事务不会因距首次故障超过 5 分钟而取消其独立的补登窗口。
+
+## 回归入口
+
+| 测试模块 | 主要验证内容 |
+| --- | --- |
+| `test_fast_recovery`、`test_preflight_budget` | 检测相位、快慢切换、多地址、真实等待上限、确认前后状态变化，未发出请求的预检不占 6 小时注销额度 |
+| `test_pair_projection` | 注销前估算补登耗时，覆盖身份读取刚好跨过 1 秒、极限预估暂缓、重复计时和条件好转 |
+| `test_recovery_veto`、`test_header_progress` | 末次慢查时国内恢复、双地址第二条路径慢读、响应头不完整、短时恢复再断、网卡和远控临时变化 |
+| `test_cold_cancel` | 冷启动即暂停或换网、首次读写与写后校验失败、同进程恢复后优先取消、未知请求防重 |
+| `test_relogin_monitor`、`test_relogin_interlocks` | 普通掉线、已在线、三次旧上限、手动连击、认证拒绝与限流、并发、变更与迟到结果 |
+| `test_bounded_restore`、`test_manual_restore` | 登录准备失败、明确离线后暂时失读、重启、超过恢复窗口的手动补登、结果未知不重发 |
+| `test_remote_guard`、`test_last_sample`、`test_restart_boundary` | 待机、静止画面、握手、进程换代、晚到的视频活动、过期样本、监听冲突、前端与服务之间的取消 |
+| `test_proxy_identity`、`test_app_paths`、`test_path_boundaries` | Windows 安装与进程归属、系统代理和 TUN、部分可达、仅境外失败、代理零控制、告警及消警 |
+| `test_safety_state`、`test_protected_ui`、`test_dormitory_and_partial` | 旧配置、显式关闭、凭据拒绝、时钟回拨、文件损坏、重启、离屏按钮、脱敏与宿舍回归 |
+| `test_guarded_routes`、`test_direct_network`、`test_uu_interlock`、`test_cache_and_instance` 等 | 原有路由、认证、远控、缓存与单实例的兼容性 |
+
+## 离屏检查可执行文件
+
+先在已隔离的环境中构建，或将下方程序路径改成下载的候选文件。仅使用 `--ui-smoke` 演示入口。它在单实例检查、系统设置写入和普通监控启动之前返回。
+
+```powershell
+$preview = Join-Path $tempRoot 'preview'
+$exe = (Resolve-Path .\dist\SZU-Guardian-Glass.exe).Path
+$process = Start-Process -FilePath $exe -WindowStyle Hidden -Wait -PassThru -ArgumentList @('--ui-smoke', ('"' + $preview + '"'))
+if ($process.ExitCode) { throw 'Preview failed' }
+$pages = Get-ChildItem -LiteralPath $preview -Filter '*.png'
+if ($pages.Count -ne 8) { throw 'Missing UI pages' }
+$pages | Select-Object Name, Length
+Get-FileHash -LiteralPath $exe -Algorithm SHA256
+```
+
+八张图覆盖状态、记录、设置、安全重登选项、代理提醒、灵动岛、掉线和主题切换。测试不验证学校服务器对真实注销的处理范围、实际密码是否有效、系统代理是否覆盖每个应用，或真实用户是否正处于远程会话。Windows 各项状态读取与最后一次系统调用之间仍存在很短的竞态窗口。模拟时长不能代替校园网实测。

@@ -137,7 +137,7 @@ class InterfaceTests(unittest.TestCase):
         self.app._poll()
         self.assertEqual(self.app.authorize_button.text(), '取消授权')
         self.assertEqual(self.app.uu_tile.value, '5 条')
-        self.assertIn('5 条连接', self.app.island.subtitle)
+        self.assertIn('UU 网络连接 5 条', self.app.island.subtitle)
 
     def test_island_springs_open_and_closes(self):
         island = self.app.island

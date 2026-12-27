@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Callable
 from urllib.parse import urlsplit
 
 import requests
+from urllib3.exceptions import HTTPError as TransportError
 
 from .direct_network import DirectNetworkError, DirectRoute
 from .models import (
@@ -17,7 +19,8 @@ from .models import (
     ZONE_OFFICE,
 )
 from .recovery import Recovery
-from .srun import LoginRefused, SrunClient, SrunStatus, UnsafeLogin, login_reply
+from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, login_reply
+from .safety import ProtectionError
 
 
 DORMITORY_LOGIN_URL = "http://172.30.255.42:801/eportal/portal/login/"
@@ -69,6 +72,13 @@ ProgressCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True, slots=True)
+class _ProbeReply:
+    status_code: int
+    headers: dict[str, str]
+    text: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectionResult:
     connected: bool
     message: str
@@ -82,6 +92,7 @@ class ConnectionResult:
     all_unreachable: bool = False
     dormitory_portal: bool = False
     check_uu: bool = True
+    app_state: str = ''
 
 
 def _format_time(timestamp: int | None) -> str:
@@ -142,6 +153,10 @@ class NetworkClient:
         self.recovery = recovery or Recovery()
         self.cancelled = cancelled
         self._submitted = False
+        self._duplicate_code = False
+        self._refresh_since = None
+        self._settings = None
+        self.protection = None  # Installed once by the production MonitorController.
         self._allow_direct_setup = session is None and portal_session is None
         self.direct_route: DirectRoute | None = None
         self._last_device_summary: str | None = None
@@ -175,23 +190,111 @@ class NetworkClient:
         self.session.headers.update(HEADERS)
         self.portal_session.headers.update(HEADERS)
 
-    def _get_check_target(self, url: str) -> requests.Response:
+    def _get_check_target(self, url: str) -> requests.Response | _ProbeReply:
         # Never follow redirects: a captive portal answers with one.  In
         # direct mode the session resolves names through the campus adapter.
-        return self.session.get(url, timeout=(3, 5), allow_redirects=False)
+        if not self._allow_direct_setup or not isinstance(self.direct_route, DirectRoute):
+            return self.session.get(url, timeout=(3, 5), allow_redirects=False)
+
+        def visit(session):
+            response = None
+            try:
+                response = session.get(url, timeout=(3, 5), allow_redirects=False, stream=True,
+                                       headers={**HEADERS, "Connection": "close", "Accept-Encoding": "identity",
+                                                "Cache-Control": "no-store, no-cache"})
+                if (response.headers.get("Age", "0").strip() != "0"
+                        or "hit" in response.headers.get("X-Cache", "").casefold()):
+                    return "unknown", None
+                token = ""
+                if url == MICROSOFT_CHECK_URL and response.status_code == 200:
+                    # Never download an arbitrary page returned by a hotspot.
+                    raw = getattr(response, "raw", None)
+                    token = (raw.read(80).decode("ascii") if raw is not None else response.text)
+                    if len(token) >= 80:
+                        return "unknown", None
+                reply = _ProbeReply(response.status_code, {"Location": response.headers.get("Location", "")}, token)
+                if ((url == MICROSOFT_CHECK_URL and reply.status_code == 200
+                        and reply.text.strip() == MICROSOFT_CHECK_TEXT)
+                        or (url != MICROSOFT_CHECK_URL and reply.status_code == 204)):
+                    return "passed", reply
+                if (300 <= reply.status_code < 400
+                        and urlsplit(reply.headers["Location"]).hostname == "net.szu.edu.cn"):
+                    return "captive", reply
+                return "other", reply
+            except requests.Timeout:
+                return "timeout", None
+            except (requests.RequestException, ValueError, OSError, TransportError):
+                return "unknown", None
+            finally:
+                if getattr(response, "raw", None) is not None:
+                    response.close()
+
+        answers = self.direct_route.each_public(urlsplit(url).hostname, visit)
+        # Any trustworthy success wins. Unclear answers beat a timeout
+        # or portal redirect, preventing a false "every route is down".
+        for kind in ("passed", "other", "unknown", "captive"):
+            for result, response in answers:
+                if result == kind:
+                    if response is None:
+                        raise requests.ConnectionError("目标状态未确认")
+                    return response
+        raise requests.ConnectTimeout("本轮全部直连地址超时")
+
+    def _probe_replies(self, passed):
+        def fetch(probe):
+            try:
+                return self._get_check_target(probe.url)
+            except (OSError, ValueError) as error:
+                return error
+
+        if not (self.recovery.fast and self._allow_direct_setup and isinstance(self.direct_route, DirectRoute)):
+            for probe in (*PROBES, *HTTPS_PROBES):
+                if probe.name not in passed:
+                    yield probe, fetch(probe)
+            return
+
+        # The normal round starts just three independent providers. Once
+        # all addresses are pinned, outage rechecks can also overlap the
+        # two HTTPS fallbacks without concurrent resolution of a name.
+        if self.recovery.count and not self.direct_route.fresh_answers(PROBE_HOSTS):
+            # A new monitor cycle discovers a fresh physical route. Warm the
+            # three hostnames once, so HTTPS need not wait for all HTTP
+            # timeouts. An unresolved name falls back to isolated batches.
+            for host in PROBE_HOSTS:
+                if self.cancelled():
+                    break
+                try:
+                    self.direct_route.resolve(host)
+                except (OSError, ValueError):
+                    continue
+        simultaneous = self.recovery.count and self.direct_route.fresh_answers(PROBE_HOSTS)
+        batches = ((*PROBES, *HTTPS_PROBES),) if simultaneous else (PROBES, HTTPS_PROBES)
+        initial = self.cancelled()
+        for batch in batches:
+            targets = [item for item in batch if item.name not in passed]
+            if not targets or not initial and self.cancelled():
+                break
+            with ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="guardian-direct") as pool:
+                results = list(pool.map(fetch, targets))
+            # No pending worker can complete or change this result later.
+            yield from zip(targets, results)
 
     def check_connection(self) -> ConnectionResult:
         started = time.perf_counter()
+        begin = self.recovery.clock()
         errors: list[str] = []
         passed: set[str] = set()
         unreachable = 0
         dormitory_portal = False
-        for probe in (*PROBES, *HTTPS_PROBES):
+        for probe, response in self._probe_replies(passed):
+            if self.recovery.fast and not 0 <= self.recovery.clock() - begin <= 20:
+                return ConnectionResult(False, "直连复测超时，等待下一轮", check_uu=False)
             if probe.name in passed:
                 continue
             label = probe.name + (" HTTPS" if probe.url.startswith("https:") else "")
             try:
-                response = self._get_check_target(probe.url)
+                if isinstance(response, Exception):
+                    raise response
                 if response.status_code == probe.status and (
                     probe.text is None or probe.text == response.text.strip()
                 ):
@@ -204,7 +307,10 @@ class NetworkClient:
                             unreachable += 1
                         if location.hostname == "172.30.255.42":
                             dormitory_portal = True
-            except requests.RequestException as exc:
+            except (DirectNetworkError, OSError, ValueError) as exc:
+                # One failed DNS lookup (or an invalid/oversized answer
+                # set) must not suppress evidence from the other providers.
+                # It also cannot contribute to an all-down verdict.
                 errors.append(f"{label} {type(exc).__name__}")
                 if isinstance(exc, requests.Timeout):
                     unreachable += 1
@@ -228,6 +334,8 @@ class NetworkClient:
         return (
             not self.cancelled() and self.direct_route is not None
             and self.direct_route.current()
+            and (not self.protection or self._settings is not None and self.protection.saved(self._settings))
+            and (self._refresh_since is None or 0 <= self.recovery.clock() - self._refresh_since <= 45)
         )
 
     def _mark_submitted(self) -> None:
@@ -251,8 +359,13 @@ class NetworkClient:
         config: AppConfig,
         notes: list[str],
     ) -> SrunStatus | None:
+        self._status_timeout = False
         try:
             status = self._teaching_srun_client(config).status()
+        except requests.Timeout:
+            self._status_timeout = True
+            notes.append("查询认证状态超时，未确认会话")
+            return None
         except UnsafeLogin:
             notes.append("认证服务证书、地址或跳转检查失败，停止认证")
             return None
@@ -303,6 +416,10 @@ class NetworkClient:
 
     def _login_teaching(self, config: AppConfig) -> str:
         result = self._teaching_srun_client(config).login()
+        self._duplicate_code = result.duplicate_code
+        self._accepted = result.success
+        if result.limited:
+            raise RateLimited("认证服务限流")
         if result.rejected:
             raise LoginRefused("教学 / 办公区认证被拒绝")
         if result.already_online:
@@ -336,7 +453,11 @@ class NetworkClient:
         if not state.lock.acquire(blocking=False):
             return ConnectionResult(False, "检测已在进行，本轮不重复认证")
         try:
-            state.configure(config.username, config.password, config.zone, config.direct_mode)
+            if state.journal:
+                config.validate()
+                self._settings = replace(config)
+            state.configure(config.username, config.password, config.zone, config.direct_mode,
+                            config.credential_revision, config.relogin)
             self._configure_direct(config.direct_mode)
             result = self._check(config, progress_callback)
             if result.connected and self.direct_route and not self.direct_route.current():
@@ -346,6 +467,9 @@ class NetworkClient:
                     check_uu=False, notes=result.notes,
                 )
             return result
+        except ProtectionError as exc:
+            state.reset_evidence()
+            return ConnectionResult(False, str(exc), check_uu=False)
         except DirectNetworkError as exc:
             state.reset_evidence()
             return ConnectionResult(False, f"检测或重连失败：{exc}；不提交认证")
@@ -353,15 +477,20 @@ class NetworkClient:
             state.reset_evidence()
             raise
         finally:
+            self._refresh_since = self._settings = None
             state.lock.release()
 
     def _check(self, config: AppConfig, progress: ProgressCallback | None) -> ConnectionResult:
         notes: list[str] = []
         teaching = config.zone in (ZONE_OFFICE, ZONE_AUTO)
         status = self._teaching_status(config, notes) if teaching else None
+        if self.protection and teaching and self.recovery.journal.record.campus != "ready":
+            return self.protection.reconcile(self, config, status, notes, progress)
         expired = status is not None and status.online is False
 
         if expired:
+            if self.protection:
+                self.protection.invalidate()
             # Keep the original fast path. A few outside sites can remain
             # available even after SRun explicitly reports not_online_error.
             self._last_device_summary = None
@@ -377,6 +506,10 @@ class NetworkClient:
                     expired = False
         else:
             current = self.check_connection()
+            if self.protection and teaching:
+                decision = self.protection.assess(self, config, status, current, notes, progress)
+                if decision is not None:
+                    return decision
             if current.connected:
                 return self._healthy(replace(
                     current, check_uu=not teaching or not self._owner_problem(status)
@@ -430,6 +563,12 @@ class NetworkClient:
             return "缺少本次登录时间"
         return ""
 
+    def _outage_proof(self, status: SrunStatus):
+        # Never carry three failed replies across an adapter, session,
+        # portal route, proxy owner or system-proxy/TUN change.
+        report = self.protection.report if self.protection else None
+        return self.direct_route.adapter, status.identity(), report.routing if report else None
+
     def _online_outage(
         self, config: AppConfig, status: SrunStatus, current: ConnectionResult,
         notes: list[str], progress: ProgressCallback | None,
@@ -449,11 +588,18 @@ class NetworkClient:
             return self._skip(current, notes, str(exc))
 
         state = self.recovery
-        ready, timing = state.observe((route.adapter, status.login_time))
+        if self.protection and (not self.protection.report or not self.protection.report.down):
+            return self._skip(current, notes, "缺少本轮的独立出口复核")
+        ready, timing = state.observe(self._outage_proof(status))
+        if ready and state.armed and config.relogin and self.protection:
+            # Evaluate a separate, fully guarded offline transaction.
+            # There is no second online refresh to accelerate or bypass.
+            return self.protection.relogin(self, config, status, current, notes, progress)
         blocked = state.blocked(refresh=True)
         if state.count == 1 or (ready and not blocked):
             # Re-open sockets on the freshly resolved route. Check on the
             # first failure and again right before any credential operation.
+            started = state.clock()
             self._fresh_sessions()
             verified = self.check_connection()
             if verified.connected:
@@ -463,8 +609,18 @@ class NetworkClient:
                 return self._skip(verified, notes, "直连复核未确认整体断网")
             confirmed = self._teaching_status(config, notes)
             reason = self._owner_problem(confirmed)
-            if reason or confirmed.login_time != status.login_time or not route.current():
+            if reason or confirmed.identity() != status.identity() or not route.current():
                 return self._skip(current, notes, reason or "复核时网卡或会话已变化")
+            if self.protection and ready:
+                if not 0 <= state.clock() - started <= 45 or self.cancelled():
+                    return self._skip(current, notes, "提交前认证状态过期或已取消")
+                # Status and route queries can block. Refresh both web
+                # paths afterwards and keep the entire group on one clock.
+                reread = self.protection.paths(route, outage=state.fast)
+                if (not reread.down or reread != self.protection.report
+                        or not 0 <= state.clock() - started <= 45):
+                    return self._skip(current, notes, "提交前应用路径恢复、变化或复核超时")
+                self._refresh_since = started
         notes.append(f"本机唯一会话、物理网卡、网关和直连 DNS 通过，三目标均不可用；{timing}")
         if not ready or blocked:
             return replace(
@@ -484,16 +640,25 @@ class NetworkClient:
         state = self.recovery
         blocked = state.blocked(refresh)
         if blocked or not self._can_submit():
+            if refresh:
+                state.reset_evidence()
             return ConnectionResult(
                 False, f"直连外网不可用或认证已失效；{blocked or '已暂停或网卡变化，取消认证'}",
                 notes=tuple(notes),
             )
         state.reserve(refresh)
         self._submitted = False
+        self._duplicate_code = self._accepted = False
         teaching = config.zone in (ZONE_OFFICE, ZONE_AUTO)
         notes.append(f"已安排限频，{state.blocked(refresh)}")
         try:
             login_message = self.send_login(config, progress)
+            if teaching and self.protection:
+                notes.append("已提交登录请求并收到答复" if self._submitted else "登录准备阶段返回，未提交登录请求")
+        except RateLimited:
+            state.reset_evidence()
+            return ConnectionResult(False, "认证服务限流，已停止本轮操作并保留冷却",
+                                    notes=tuple(notes), check_uu=False)
         except LoginRefused:
             state.reject(config.username, config.password)
             return ConnectionResult(
@@ -510,10 +675,15 @@ class NetworkClient:
             # A timeout may occur after the portal processed the request.
             # Never print an exception containing the query string.
             login_message = f"未确认认证结果（{type(exc).__name__}）"
+        finally:
+            # The write deadline must not cut short the independent
+            # read-only checks which begin after authentication returns.
+            self._refresh_since = None
         if progress:
             progress(f"{login_message}，正在复测外网…")
 
         verified = ConnectionResult(False, "直连外网不可用（未检测）")
+        all_failed = 0
         for attempt, delay in enumerate(self.verify_delays, start=1):
             self.sleeper(delay)
             if not self._can_submit():
@@ -524,8 +694,19 @@ class NetworkClient:
                 )
             verified = self.check_connection()
             if verified.connected:
-                verified_owner = not teaching or not self._owner_problem(self._teaching_status(config, notes))
+                ownership = self._teaching_status(config, notes) if teaching else None
+                verified_owner = not teaching or not self._owner_problem(ownership)
                 state.recovered()
+                if self.protection and teaching:
+                    report = self.protection.paths(self.direct_route)
+                    notes.append(report.label())
+                    if not report.good:
+                        return ConnectionResult(False, "外网部分目标已响应，两条国内路径尚未同时确认，请检查应用代理或校园网",
+                                                notes=tuple(notes), check_uu=False, login_attempted=self._submitted)
+                    if not (self._accepted and self._submitted and verified_owner):
+                        return ConnectionResult(True, "国内访问已恢复，未确认本次登录建立了新会话",
+                                                verified.latency_ms, login_attempted=self._submitted,
+                                                check_uu=False, notes=tuple(notes))
                 return ConnectionResult(
                     True, "已自动重连，网络恢复正常（外网复测通过）" if self._submitted else "网络连接正常（复测通过）",
                     verified.latency_ms, reconnected=self._submitted, login_attempted=self._submitted,
@@ -534,6 +715,8 @@ class NetworkClient:
                 )
             if not verified.all_unreachable:
                 state.reset_evidence()
+            else:
+                all_failed += 1
             if progress and attempt < len(self.verify_delays):
                 progress(f"外网尚未恢复，{self.verify_delays[attempt]:g} 秒后再次复查…")
 
@@ -544,9 +727,29 @@ class NetworkClient:
                 recheck = "；复查认证状态未知"
             elif status.online:
                 recheck = "；复查认证状态在线，不能据此判断外网恢复"
+                if (refresh and self._submitted and self._duplicate_code and all_failed >= 3
+                        and self._can_submit() and not self._owner_problem(status)
+                        and status.local_session(self.direct_route.source_ip)):
+                    proof_ok = True
+                    if self.protection:
+                        after_started = state.clock()
+                        after = self.protection.paths(self.direct_route, outage=state.fast)
+                        proof_ok = (after.down and after == self.protection.report
+                                    and 0 <= state.clock() - after_started <= 45
+                                    and self._can_submit() and self.direct_route.current())
+                        notes.append("刷新后独立确认" + after.label())
+                    if proof_ok:
+                        state.duplicate(self._outage_proof(status))
+                    else:
+                        state.reset_evidence()
+                    if state.duplicates:
+                        notes.append("本机普通刷新返回已在线，三轮公网复测及应用路径均未通过")
+                elif refresh:
+                    state.duplicates = 0
             else:
                 recheck = "；复查认证状态仍不在线"
         return ConnectionResult(
             False, f"{login_message}，外网仍不可用（{verified.message}{recheck}）；{state.blocked(refresh)}",
             login_attempted=self._submitted, notes=tuple(notes),
+            check_uu=not (self.protection and teaching),
         )

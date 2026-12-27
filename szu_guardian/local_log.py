@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -96,6 +97,27 @@ def migrate_logs(source: Path, target: Path) -> int:
     return moved
 
 
+_PRIVATE = re.compile(
+    r"(?i)https?://|(?:[a-z]:[\\/]|\\\\)[^\s]+|"
+    r"(?:\d{1,3}\.){3}\d{1,3}|(?:[a-f0-9]{1,4}:){4,}|[a-f0-9]{0,4}::[a-f0-9:]+|"
+    r"(?:\w+@[\w.-]+)|(?:[?&]|\b)(?:ip|username|user_account|password|user_password|chksum|"
+    r"info|access_token|token|secret|session_id|challenge|callback)\s*=|"
+    r"(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}"
+)
+
+
+def safe_line(message, secrets=()):
+    """Last line of defence. Do not persist even fragments of a suspect URL."""
+    text = " ".join(str(message).splitlines())
+    if _PRIVATE.search(text):
+        return "诊断信息含有私人数据，已省略"
+    for value in secrets:
+        if value and (len(value) >= 4 and value in text
+                      or len(value) < 4 and re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text)):
+            return "诊断信息含有私人数据，已省略"
+    return text
+
+
 class LocalLog:
     def __init__(self, directory: Path | None = None):
         self.directory = directory or default_log_directory()
@@ -114,7 +136,7 @@ class LocalLog:
 
     def write(self, message: str, level: str = "info") -> None:
         now = dt.datetime.now()
-        safe_message = " ".join(str(message).splitlines())
+        safe_message = safe_line(message)
         line = f"{now:%Y-%m-%d %H:%M:%S} [{level.upper()}] {safe_message}\n"
         path = self.directory / f"guardian-{now:%Y-%m-%d}.log"
         with self._lock:

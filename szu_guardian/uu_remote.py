@@ -590,6 +590,7 @@ def _wait_until(
 def _restart_service(
     service: ServiceState | None,
     sleeper: Callable[[float], None],
+    before_service: Callable[[], bool] | None = None,
 ) -> tuple[str, str]:
     """Restart the background service.
 
@@ -604,6 +605,8 @@ def _restart_service(
         return bool(current and current.running and current.pid != service.pid)
 
     if is_elevated():
+        if before_service and not before_service():
+            return "failed", "空闲、服务身份或取消状态变化，已保留后台服务"
         _run([_system_tool("cmd.exe"), "/d", "/c", _service_restart_script()])
         if _wait_until(restarted, 10.0, sleeper):
             return "restarted", ""
@@ -612,6 +615,10 @@ def _restart_service(
     if not elevated_task_exists():
         return "skipped", "未授权完整重启"
 
+    # Task existence checks may block. Recheck after them, at the actual
+    # service action, never on the evidence that authorized the client stop.
+    if before_service and not before_service():
+        return "failed", "空闲、服务身份或取消状态变化，已保留后台服务"
     code, _ = _run([_system_tool("schtasks.exe"), "/Run", "/TN", ELEVATED_TASK_NAME])
     if code != 0:
         return "failed", "无法触发已授权的重启任务，请重新授权完整重启"
@@ -628,6 +635,8 @@ def restart_uu_remote(
     sleeper: Callable[[float], None] = time.sleep,
     *,
     before_stop: Callable[[], bool] | None = None,
+    service_guard: Callable[[ServiceState], bool] | None = None,
+    frontend_absent: Callable[[], bool] | None = None,
 ) -> RestartResult:
     """Stop UU Remote and start it again.  Never raises for expected failures."""
     if sys.platform != "win32":
@@ -645,8 +654,25 @@ def restart_uu_remote(
     # service queries. The manual path is separately confirmed in the UI.
     if before_stop and (not command or not before_stop()):
         return RestartResult(False, "操作前复核未确认空闲，保留 UU 远程", "warning")
-    client_stopped = _kill_image(CLIENT_IMAGE)
-    service_status, service_detail = _restart_service(service, sleeper)
+    began = time.monotonic()
+    try:
+        client_stopped = _kill_image(CLIENT_IMAGE)
+    except (OSError, subprocess.TimeoutExpired):
+        client_stopped = False
+
+    def allow_service() -> bool:
+        return bool(service_guard and service and 0 <= time.monotonic() - began <= 5
+                    and service_guard(service) and 0 <= time.monotonic() - began <= 5)
+
+    service_status, service_detail = "failed", "未确认主程序正常退出，保留后台服务"
+    if client_stopped:
+        if before_stop is None:
+            service_status, service_detail = _restart_service(service, sleeper)
+        elif frontend_absent and frontend_absent():
+            try:
+                service_status, service_detail = _restart_service(service, sleeper, allow_service)
+            except (OSError, subprocess.TimeoutExpired):
+                service_status, service_detail = "failed", "未能复核后台服务，已停止后续操作"
 
     if command is None:
         return RestartResult(
@@ -654,7 +680,7 @@ def restart_uu_remote(
             "已结束 UU 远程，但未找到主程序路径，无法重新启动",
             "warning",
         )
-    if not client_stopped and _image_running(CLIENT_IMAGE):
+    if not before_stop and not client_stopped and _image_running(CLIENT_IMAGE):
         return RestartResult(
             False,
             "无法结束 UU 远程主程序（可能以管理员身份运行），未执行重启",
@@ -662,10 +688,14 @@ def restart_uu_remote(
         )
 
     sleeper(1.0)
+    # Even if cancelled or the stop result was lost, restore a definitely
+    # absent frontend once. Never duplicate a surviving or replaced client.
+    if before_stop and (not frontend_absent or not frontend_absent()):
+        return RestartResult(False, "主程序仍在运行或无法确认退出，未重复启动，请检查 UU 远程", "warning")
     try:
         _launch(command)
     except OSError as exc:
-        return RestartResult(False, f"UU 远程主程序启动失败：{exc}", "warning")
+        return RestartResult(False, f"UU 远程主程序启动失败（{type(exc).__name__}）", "warning")
     if not _wait_until(
         lambda: _image_running(CLIENT_IMAGE),
         CLIENT_START_TIMEOUT_SECONDS,
@@ -885,13 +915,56 @@ def _uu_generations(processes: _Processes) -> _Generations | None:
         return None
 
 
-def _connection_state(processes: _Processes, timeout: float) -> int | None:
+def _listener_overlap(row, listeners) -> bool:
+    """An active local TCP endpoint can belong to a wildcard listener.
+
+    Match actual address family and port. Keep unrelated owners, passive
+    listeners and already closed sockets out of the remote-session veto.
+    """
+    if row[0] != "TCP" or row[3] in ("LISTENING", "TIME_WAIT", "CLOSED", "CLOSE_WAIT", "DELETE_TCB"):
+        return False
+
+    def local(value):
+        address = _endpoint(value)
+        return getattr(address, "ipv4_mapped", None) or address, int(value.rsplit(":", 1)[1])
+
+    actual, port = local(row[1])
+    for listener in listeners:
+        bound, number = local(listener[1])
+        if (number == port and bound.version == actual.version
+                and (bound.is_unspecified or bound == actual)):
+            return True
+    return False
+
+
+def _connection_state(processes: _Processes, timeout: float, listeners=None) -> int | None:
     """A complete socket table for the already identified processes."""
     code, output = _run([_system_tool("netstat.exe"), "-ano"], timeout=timeout)
     rows = _socket_rows(output) if code == 0 else None
     if not rows:
         return None
     pids = set().union(*processes.values())
+    if listeners is not None:
+        observed = tuple(sorted(tuple(row) for row in rows if int(row[-1]) in pids
+                                and row[0] == "TCP" and row[3] == "LISTENING"))
+        if not observed or observed != listeners:
+            return None
+        # A process may have disappeared in the gap between the last full
+        # sample and this final netstat reading. Only re-read the inventory
+        # for an active overlap outside the already known UU PIDs.
+        conflicts = {int(row[-1]) for row in rows if int(row[-1]) not in pids
+                     and _listener_overlap(row, observed)}
+        if conflicts:
+            from . import windows_state as win
+            owners = win.processes()
+            if 0 in conflicts or any(pid not in owners for pid in conflicts):
+                return None
+    # A loopback socket can be a real remote session through a forwarder.
+    # Require the exact reverse socket, owned by this same UU inventory.
+    peers = {}
+    for row in rows:
+        if row[0] == "TCP" and row[3] == "ESTABLISHED":
+            peers.setdefault((row[1], row[2]), []).append(int(row[-1]))
     seen = set()
     uncertain = False
     for fields in rows:
@@ -900,13 +973,22 @@ def _connection_state(processes: _Processes, timeout: float) -> int | None:
             continue
         seen.add(pid)
         if fields[0] == "TCP":
-            if fields[3] in ("LISTENING", "TIME_WAIT", "CLOSE_WAIT", "CLOSED"):
+            if fields[3] in ("LISTENING", "TIME_WAIT", "CLOSED"):
                 continue
             endpoint = fields[2]
+            if _endpoint(endpoint).is_loopback:
+                opposite = peers.get((fields[2], fields[1]), [])
+                if (fields[3] != "ESTABLISHED" or len(opposite) != 1 or opposite[0] not in pids
+                        or not _endpoint(fields[1]).is_loopback):
+                    return None
+                continue
         else:
-            if fields[2] != "*:*" and not _endpoint(fields[2]).is_loopback:
-                return 1  # a UDP stream with a known remote endpoint
-            endpoint = fields[1]
+            if fields[2] != "*:*":
+                return None if _endpoint(fields[2]).is_loopback else 1
+            # A UDP bind does not identify the application on the other
+            # end. This includes a loopback bind used with a local relay.
+            uncertain = True
+            continue
         address = _endpoint(endpoint)
         if not address.is_loopback:
             if fields[0] == "TCP" and fields[3] == "ESTABLISHED":
@@ -936,7 +1018,7 @@ def automatic_restart_probe() -> int | None:
 
 
 def _final_idle(
-    processes: _Processes, generations: _Generations, cancelled: Callable[[], bool],
+    processes: _Processes, generations: _Generations, cancelled: Callable[[], bool], listeners=None,
 ) -> bool:
     """Last sample before stop. No tasklist, launch lookup or HTTP after it."""
     try:
@@ -948,13 +1030,18 @@ def _final_idle(
         # all four lookups, then use only the fast kernel identity snapshot,
         # cancellation / adapter check and the clock. This is not atomic.
         return (
-            _connection_state(processes, timeout=_FINAL_SOCKET_BUDGET) == 0
+            _connection_state(processes, timeout=_FINAL_SOCKET_BUDGET, listeners=listeners) == 0
             and _uu_generations(processes) == generations
             and not cancelled()
             and 0 <= time.monotonic() - start <= _FINAL_SOCKET_BUDGET
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
+
+
+def _restart_guard():
+    from .remote_guard import RestartGuard
+    return RestartGuard(time.monotonic)
 
 
 def recover_if_offline(
@@ -969,6 +1056,7 @@ def recover_if_offline(
 ) -> RestartResult:
     """Automatic path only. Manual restarts retain explicit user confirmation."""
     waiter = waiter or wait_until_online
+    guard = _restart_guard() if probe is None and restarter is None else None
     processes = None
     generations = None
 
@@ -995,7 +1083,9 @@ def recover_if_offline(
         # before the time-bounded, generation-checked connection sample.
         return (
             still_idle() and processes is not None and generations is not None
-            and network_ready() and _final_idle(processes, generations, cancelled)
+            and network_ready() and guard is not None and guard.final()
+            and _final_idle(processes, generations, cancelled, guard.listeners())
+            and guard.fresh_signals()
         )
 
     for delay in (0, 10, 10):
@@ -1006,13 +1096,17 @@ def recover_if_offline(
         count = sample()
         if count:
             return RestartResult(True, "UU 远程已有连接，保留当前进程，未重启")
-        if count is None:
+        if count is None or guard is not None and not guard.remember():
             return RestartResult(False, "不能排除正在使用的远程连接，未重启 UU 远程", "warning")
     if (cancelled() or not find_launch_command() or cancelled()
             or not network_ready() or not still_idle()):
         return RestartResult(False, "无法确认可安全启动，未重启 UU 远程", "warning")
     if restarter is None:
-        result = restart_uu_remote(progress, sleeper, before_stop=before_stop)
+        result = restart_uu_remote(
+            progress, sleeper, before_stop=before_stop,
+            service_guard=lambda service: (not cancelled() and guard.after_frontend(service, cancelled)),
+            frontend_absent=guard.frontend_absent if guard else None,
+        )
     else:
         result = restarter(progress, sleeper)
     if not result.success:
@@ -1048,6 +1142,7 @@ def restart_and_verify(
     waiter: Callable[..., int | None] | None = None,
 ) -> RestartResult:
     """Restart UU Remote, confirm it is online, and retry once if it is not."""
+    require_fresh_guard = restarter is None
     restarter = restarter or restart_uu_remote
     waiter = waiter or wait_until_online
     result = restarter(progress_callback, sleeper)
@@ -1063,6 +1158,12 @@ def restart_and_verify(
         if connections is None:
             return RestartResult(True, f"{result.message}（未找到 {ONLINE_IMAGE}，无法确认是否上线）", "warning")
         if attempt == 1:
+            if require_fresh_guard:
+                # One manual confirmation applies only to the first stop.
+                # Retrying after a minute requires all automatic idle checks.
+                report = progress_callback or (lambda _: None)
+                report("UU 远程尚未上线，重新核实是否空闲，未确认时不再重启")
+                return recover_if_offline(report, sleeper=sleeper, waiter=waiter)
             if progress_callback:
                 progress_callback(f"UU 远程 {ONLINE_TIMEOUT_SECONDS:g} 秒内没有连上服务器，再重启一次…")
             result = restarter(progress_callback, sleeper)

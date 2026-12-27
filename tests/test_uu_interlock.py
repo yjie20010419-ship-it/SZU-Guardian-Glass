@@ -20,6 +20,12 @@ class UUInterlockTests(unittest.TestCase):
     def setUp(self):
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
+        # These original tests isolate tasklist, netstat and generation
+        # races. The added controller/video veto is tested separately.
+        protected = SimpleNamespace(remember=lambda: True, final=lambda: True,
+                                    listeners=lambda: (tuple(self.SERVER.split()),),
+                                    frontend_absent=lambda: True, fresh_signals=lambda: True)
+        self.patches.enter_context(patch.object(uu, "_restart_guard", return_value=protected))
         self.inventory = {
             name: (0, f'"{name}","{pid}","Console","1","1,200 K"\r\n')
             for name, pid in self.IMAGES.items()

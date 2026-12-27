@@ -17,6 +17,8 @@ from .appearance import ThemeStore, normalize_color
 from .models import AppConfig, ZONE_AUTO, ZONE_OFFICE, ZONE_DORMITORY
 from .monitor import MonitorController, MonitorEvent
 from .storage import ConfigStore
+from .local_log import safe_line
+from .safety import Journal, default_journal
 from .startup import is_autostart_enabled, set_autostart
 from .local_log import LocalLog, LOCATION_FILE, chosen_log_directory, legacy_log_directory, migrate_logs, old_log_locations, save_log_location
 from . import data_dir as data_location
@@ -156,6 +158,8 @@ class GuardianApp:
                 network_ready=self.monitor.uu_network_ready,
             ),
             observe_only_seconds=120 if handover else 0,
+            journal=Journal(store.path.with_name("demo-actions.json") if preview else default_journal()),
+            saved=store.unchanged,
         )
         self.data_dir = store.path.parent
         # Preview/tests keep everything inside their temporary data folder.
@@ -179,6 +183,9 @@ class GuardianApp:
         self.log_entries = deque()
         self.is_exiting = False
         self.tray_notice_shown = False
+        self._app_alert = False
+        self._app_state = ""
+        self._alert_after = 0.0
         self.busy = False
         self.manual_thread = None
         self.next_check = None
@@ -213,18 +220,22 @@ class GuardianApp:
         last_entry = self._last_log_time()
         unclean = run_marker.begin(self.data_dir)
         self._append_log(f'程序已启动（v{__version__}）')
+        if self.store.problem:
+            self._append_log("设置损坏或无法解密，已暂停守护，请在本机检查设置", "warning")
+            self.notice.setText("设置不可用，已暂停守护")
         if handover:
-            self._append_log('更新后前 120 秒仅检测，不提交登录或重启 UU 远程')
+            self._append_log("更新后前 120 秒仅检测，不提交认证或重启 UU")
         if unclean:
             self._append_log(run_marker.unclean_message(last_entry), 'warning')
         if not preview and inside_job():
             self._append_log('守护程序是由其他程序启动的（不是桌面或开机自启），那个程序退出或更新时，可能把守护程序和 UU 远程一起关掉。建议退出后从桌面重新打开', 'warning')
         if self.migrated_logs:
-            self._append_log(f'已把 {self.migrated_logs} 个日志文件移到 {self.local_log.directory}')
+            self._append_log(f'已迁移 {self.migrated_logs} 个日志文件')
         self._refresh_stats()
         self._set_idle_state()
         self.last_network_trigger = 0.0
-        self.net_watch = AddressChangeWatcher(lambda: self.events.put(('netchange', None)))
+        self.net_watch = AddressChangeWatcher(lambda: self.events.put(('netchange', None)),
+                                              on_detected=self.monitor.invalidate_writes)
         if not preview:
             self.net_watch.start()
             self._refresh_uu_status_async()
@@ -314,7 +325,7 @@ class GuardianApp:
     def _build_status(self) -> None:
         layout = self._page()
         layout.addStretch(2)
-        self.ring = ProgressRing(250, 10)
+        self.ring = ProgressRing(222, 10)
         inner = QVBoxLayout(self.ring)
         inner.setContentsMargins(24, 0, 24, 0)
         inner.setSpacing(4)
@@ -334,7 +345,8 @@ class GuardianApp:
         tiles.addStretch()
         self.rate_tile = StatTile('rate', '—', '今日在线率')
         self.drop_tile = StatTile('drop', '0 次', '今日掉线')
-        self.uu_tile = StatTile('uu', '—', 'UU 远程连接')
+        self.uu_tile = StatTile('uu', '—', 'UU 网络连接')
+        self.uu_tile.setToolTip("UU 服务端对外建立的 TCP 连接数，含待机通信。远控活动会另外核验。")
         for tile in (self.rate_tile, self.drop_tile, self.uu_tile):
             tiles.addWidget(tile)
         tiles.addStretch()
@@ -350,9 +362,19 @@ class GuardianApp:
         row.addWidget(self.check_button)
         row.addSpacing(8)
         row.addWidget(self.stop_button)
+        self.relogin_button = button("安全重登", self._request_relogin)
+        self.relogin_button.setToolTip("教学 / 办公区。与自动重登共用断网证据、限额和远程保护")
+        row.addSpacing(8)
+        row.addWidget(self.relogin_button)
         row.addStretch()
         layout.addLayout(row)
         self.hover_lifts = [HoverLift(self.check_button), HoverLift(self.stop_button)]
+        self.guard_status = label("", "muted")
+        self.guard_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.guard_status.setMinimumWidth(0)
+        self.guard_status.setWordWrap(True)
+        self.guard_status.setFixedHeight(36)
+        layout.addWidget(self.guard_status)
         self.ticker = Ticker()
         layout.addWidget(self.ticker)
         layout.addStretch(3)
@@ -396,7 +418,7 @@ class GuardianApp:
         # -- campus network account
         network, form = card()
         form.addWidget(label('校园网', 'sectionTitle'))
-        form.addWidget(label('密码用 Windows 加密保存，只有这台电脑上的当前账号能解开', 'muted'))
+        form.addWidget(label('保存后，账号和密码由 Windows 当前用户加密保护', 'muted'))
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(10)
@@ -405,6 +427,8 @@ class GuardianApp:
         self.password = QLineEdit(self.config.password)
         self.password.setPlaceholderText('统一身份认证密码')
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.username.textEdited.connect(self._editing)
+        self.password.textEdited.connect(self._editing)
         password_row = QHBoxLayout()
         password_row.setContentsMargins(0, 0, 0, 0)
         password_row.addWidget(self.password)
@@ -415,9 +439,11 @@ class GuardianApp:
         for name, value in ZONES:
             self.zone.addItem(name, value)
         self.zone.setCurrentIndex(max(0, self.zone.findData(self.config.zone)))
+        self.zone.currentIndexChanged.connect(self._editing)
         self.interval = QSpinBox()
         self.interval.setRange(1, 1440)
         self.interval.setSuffix(' 分钟')
+        self.interval.setToolTip("开启安全重登和物理直连时，教学 / 办公区正常约每 45 秒检测。其他模式使用此间隔。")
         self.interval.setValue(self.config.interval_minutes)
         # The spin box's inner editor ignores the style sheet padding; match the other fields.
         self.interval.findChild(QLineEdit).setTextMargins(12, 0, 0, 0)
@@ -467,6 +493,14 @@ class GuardianApp:
         options, body = card()
         body.addWidget(label('守护选项', 'sectionTitle'))
         self.start_on_launch = Switch('启动后自动守护', self.config.start_on_launch)
+        self.relogin = Switch("主动注销后重新登录", self.config.relogin)
+        self.relogin.toggled.connect(self._save_protection)
+        body.addWidget(self.relogin)
+        hint = label("教学 / 办公区开启强制直连时，正常约每 45 秒检测。确认持续全断且普通刷新无效后，"
+                     "争取在断网 5 分钟内重登。远控中、状态不明或限频时暂缓。"
+                     "仅代理故障时保留连接，请手动检查 FlClash。", "muted")
+        hint.setWordWrap(True)
+        body.addWidget(hint)
         self.restart_uu = Switch('重连后重启 UU 远程', self.config.restart_uu_remote)
         self.direct_mode = Switch('检测与认证强制直连（绕过 Clash 等代理）', self.config.direct_mode)
         self.autostart = Switch('开机启动', self.config.autostart if self.preview else is_autostart_enabled() or self.config.autostart)
@@ -516,6 +550,9 @@ class GuardianApp:
             notice.setText('文件夹不存在')
 
     def _apply_data_dir(self) -> None:
+        if self.monitor.running:
+            self.data_dir_notice.setText("请先暂停守护，再移动设置文件夹")
+            return
         old = self.data_dir
         try:
             if self.preview:
@@ -538,7 +575,7 @@ class GuardianApp:
         self.data_dir_input.setText(str(path))
         text = f'配置文件夹已改为 {path}' + (f'，已移入 {len(moved)} 个文件' if moved else '')
         self.data_dir_notice.setText(text)
-        self._append_log(text)
+        self._append_log("配置文件夹已更新")
 
     def _build_log_dir_card(self) -> QFrame:
         frame, body = card()
@@ -572,7 +609,7 @@ class GuardianApp:
         self.log_dir_input.setText(str(path))
         text = f'日志文件夹已改为 {path}' + (f'，已移入 {moved} 个日志文件' if moved else '')
         self.log_dir_notice.setText(text)
-        self._append_log(text)
+        self._append_log("日志文件夹已更新")
 
     def _build_cache_card(self) -> QFrame:
         frame, body = card()
@@ -620,7 +657,7 @@ class GuardianApp:
             return
         self.cache_input.setText(str(path))
         self.cache_notice.setText(f'已设置为 {path}，下次启动生效')
-        self._append_log(f'程序缓存文件夹已设置为 {path}（下次启动生效）')
+        self._append_log('程序缓存文件夹已更新（下次启动生效）')
 
     def _clean_cache(self) -> None:
         removed, freed = cache_dir.cleanup_stale(cache_dir.default_search_dirs(), cache_dir.running_from())
@@ -709,11 +746,20 @@ class GuardianApp:
 
     # ------------------------------------------------------------------ settings
     def _read_form(self) -> AppConfig:
-        config = AppConfig(username=self.username.text(), password=self.password.text(), zone=self.zone.currentData(), interval_minutes=self.interval.value(), autostart=self.autostart.isChecked(), start_on_launch=self.start_on_launch.isChecked(), direct_mode=self.direct_mode.isChecked(), restart_uu_remote=self.restart_uu.isChecked())
+        config = AppConfig(username=self.username.text(), password=self.password.text(), zone=self.zone.currentData(), interval_minutes=self.interval.value(), autostart=self.autostart.isChecked(), start_on_launch=self.start_on_launch.isChecked(), direct_mode=self.direct_mode.isChecked(), restart_uu_remote=self.restart_uu.isChecked(),
+                           relogin=self.relogin.isChecked())
         config.validate()
         return config
 
+    def _cadence(self):
+        cfg = self.config
+        if cfg.relogin and cfg.direct_mode and cfg.zone != ZONE_DORMITORY:
+            return "安全重登开启，正常约每 45 秒检测"
+        return f"正常检测间隔 {cfg.interval_minutes} 分钟"
+
     def _save_settings(self, checked: bool=False, *, quiet: bool=False) -> bool:
+        if self.monitor.running:
+            self.monitor.inhibit()
         try:
             config = self._read_form()
             self.store.save(config)
@@ -727,13 +773,69 @@ class GuardianApp:
                 self.monitor.update_config(config)
                 self.next_check = None
             if not quiet:
-                self._append_log(f'设置已保存并立即生效（检测间隔 {config.interval_minutes} 分钟）' if running else '设置已安全保存')
+                self._append_log(f'设置已保存并立即生效（{self._cadence()}）' if running else '设置已安全保存')
             self.notice.setText('设置已保存并已生效' if running else '设置已保存')
             self._refresh_island()
             return True
         except (ValueError, OSError) as exc:
-            self._error('无法保存', str(exc))
+            if self.monitor.running:
+                self.monitor.stop()
+            self._protection_status("保存失败，已暂停守护")
+            self._error("无法保存", str(exc))
             return False
+
+    def _editing(self, *_args):
+        if self.monitor.running:
+            self.monitor.inhibit()
+            self.notice.setText("修改期间暂停自动操作，保存后恢复")
+            self._protection_status("设置正在修改，自动操作已暂停")
+
+    def _save_protection(self, *_args):
+        self.monitor.inhibit()
+        if not self.config.username and not self.username.text() and not self.password.text():
+            try:
+                from dataclasses import replace
+                flags = replace(self.config, relogin=self.relogin.isChecked())
+                self.store.save(flags, options_only=True)
+                self.config = flags
+            except (OSError, ValueError) as exc:
+                self._protection_status("设置保存失败")
+                self._error("无法保存", str(exc))
+                return
+        elif not self._save_settings(quiet=True):
+            return
+        self._protection_status()
+
+    def _protection_status(self, message="", count=0):
+        enabled = self.config.relogin and self.config.direct_mode and self.config.zone != ZONE_DORMITORY
+        title = "安全重登已开启" if enabled else ("安全重登已关闭" if not self.config.relogin else "安全重登不适用于当前模式")
+        if count:
+            title += " · 已复测三轮"
+        text = title + (" · " + message if message else "")
+        self.guard_status.setToolTip(text)
+        self.guard_status.setText(text if len(text) <= 62 else text[:60] + "…")
+        self.relogin_button.setEnabled(enabled and self.monitor.running and not self.is_exiting)
+
+    def _request_relogin(self):
+        if self.preview or self.is_exiting or not self.monitor.running or not self.config.relogin:
+            return
+        started = time.monotonic()
+        generation = self.monitor.generation
+        answer = QMessageBox.question(
+            self.window, "安全重登",
+            "仅复核当前教学网会话。普通刷新返回已在线、三轮外网复测仍全断、确认无人远控且还有登录额度时，"
+            "才会尝试注销和重登。若上次已离线、尚未提交登录且补登已结束，只复核普通登录。"
+            "可能短时断网，密码失效时需在本机手动登录。继续复核？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if (answer != QMessageBox.StandardButton.Yes or not 0 <= time.monotonic() - started <= 45
+                or self.monitor.generation != generation or self.is_exiting
+                or not self.monitor.running or not self.config.relogin):
+            self._protection_status("已取消本次手动请求")
+            return
+        reason = self.monitor.request_relogin()
+        self._protection_status(reason)
+        self._append_log(reason)
 
     def _autosave(self, *_args) -> None:
         """Switches apply at once; without an account yet they wait for “保存”."""
@@ -758,8 +860,16 @@ class GuardianApp:
             self.next_check = None
             self.countdown.setText('正在请求立即检测…')
             self._append_log('已请求立即检测')
-        elif self._save_settings(quiet=True):
-            self._start_saved()
+        else:
+            # Resume using the exact saved ciphertext if the form is
+            # unchanged. Re-encryption would invalidate a pending, proven
+            # offline transaction even though the user simply paused.
+            try:
+                unchanged = self._read_form() == self.config and self.store.unchanged(self.config)
+            except ValueError:
+                unchanged = False
+            if unchanged or self._save_settings(quiet=True):
+                self._start_saved()
 
     def _start_saved(self) -> None:
         # Startup must not re-encrypt configuration or rewrite the Run key.
@@ -773,7 +883,7 @@ class GuardianApp:
         self.active_interval = self.config.interval_minutes
         self.monitor.start(self.config)
         self._set_running_buttons(True)
-        self._append_log(f'开始监控，间隔 {self.active_interval} 分钟')
+        self._append_log(f'开始监控，{self._cadence()}')
 
     def _stop_monitoring(self) -> None:
         if not self.monitor.running:
@@ -788,6 +898,10 @@ class GuardianApp:
         self.island.check_button.setText('立即检测' if running else '开始守护')
         self.stop_button.setEnabled(running)
         self.island.pause_button.setEnabled(running)
+        self._protection_status()
+        if not running:
+            self._app_alert = False
+            self.relogin_button.setEnabled(False)
 
     def _background(self, operation, kind: str) -> None:
         if self.busy or self.is_exiting:
@@ -800,7 +914,7 @@ class GuardianApp:
             try:
                 self.events.put((kind, operation()))
             except Exception as exc:
-                self.events.put(('error', str(exc)))
+                self.events.put(('error', type(exc).__name__))
             finally:
                 self.events.put(('idle', None))
         self.manual_thread = threading.Thread(target=work, daemon=False, name='guardian-uu-ui')
@@ -842,7 +956,13 @@ class GuardianApp:
         if self.monitor.running:
             QMessageBox.information(self.window, '请先暂停守护', '为避免和自动重连同时重启 UU，请先暂停守护，再手动重启。')
             return
-        if QMessageBox.question(self.window, '重启 UU 远程', '将结束并重新启动 UU 远程，当前远程连接会中断。是否继续？') != QMessageBox.StandardButton.Yes:
+        started = time.monotonic()
+        answer = QMessageBox.question(
+            self.window, '重启 UU 远程', '将结束并重新启动 UU 远程，当前远程连接会中断。是否继续？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if (answer != QMessageBox.StandardButton.Yes or not 0 <= time.monotonic() - started <= 45
+                or self.preview or self.busy or self.monitor.running or self.is_exiting):
             return
         self._background(lambda: uu_remote.restart_and_verify(lambda message: self.events.put(('log', message))), 'uu-result')
 
@@ -865,7 +985,7 @@ class GuardianApp:
     def _uu_text(self) -> str:
         if self.uu_connections is None:
             return 'UU 状态未知'
-        return f'UU 在线 {self.uu_connections} 条连接' if self.uu_connections else 'UU 未连上服务器'
+        return f'UU 网络连接 {self.uu_connections} 条' if self.uu_connections else 'UU 未检测到外部连接'
 
     def _zone_text(self) -> str:
         return ZONE_SHORT.get(self.config.zone, '教学/办公区')
@@ -917,7 +1037,7 @@ class GuardianApp:
                 self.authorize_button.setText('取消授权' if authorized else '授权完整重启')
             elif kind == 'uu-conn':
                 self.uu_connections = value
-                self.uu_tile.set('—' if value is None else f'{value} 条', 'UU 远程连接' if value else ('未连上服务器' if value == 0 else 'UU 远程未运行'))
+                self.uu_tile.set('—' if value is None else f'{value} 条', 'UU 网络连接' if value is not None else 'UU 状态未知')
                 self._refresh_island()
             elif kind == 'uu-result':
                 self._append_log(value.message, value.level)
@@ -935,6 +1055,29 @@ class GuardianApp:
                 self.uu_button.setEnabled(True)
 
     def _apply_event(self, event: MonitorEvent) -> None:
+        from dataclasses import replace
+        event = replace(event, message=safe_line(event.message, (self.config.username, self.config.password)))
+        if event.state == "protection":
+            now = time.monotonic()
+            if event.generation >= 0 and (self.monitor.generation != event.generation
+                                         or not 0 <= now - event.issued_at <= 30):
+                return
+            self._app_state = event.app_state
+            if event.app_state == "alert" and not self._app_alert:
+                self._app_alert = True
+                # One toast per incident. Never queue a missed notification
+                # or keep replaying it after the user changes their settings.
+                if now >= self._alert_after:
+                    self._alert_after = now + 1800
+                    if not self.preview and self.tray.isVisible() and self.tray.supportsMessages():
+                        self.tray.showMessage("校园直连正常 · 请检查应用代理", event.message,
+                                              QSystemTrayIcon.MessageIcon.Warning, 8000)
+            elif event.app_state not in ("alert", "recovering", "uncertain"):
+                self._app_alert = False
+            self._protection_status(event.message, event.duplicates)
+            return
+        if event.state == "reconnecting":
+            self._protection_status(event.message)
         titles = {'checking': '正在检测网络', 'reconnecting': '正在重新连接', 'restarting': '正在重启 UU 远程', 'online': '校园网已连接', 'offline': '校园网连接异常', 'stopped': '守护已暂停'}
         short = {'checking': '检测中', 'reconnecting': '重连中', 'restarting': '重启 UU', 'online': '已连接', 'offline': '已断开', 'stopped': '已暂停'}
         # Routine lines stay in the on-screen activity list but are folded
@@ -990,6 +1133,23 @@ class GuardianApp:
             if event.state == 'stopped':
                 self._set_running_buttons(False)
             self._append_log(event.message, event.level, persist=False)
+        if event.state == "stopped":
+            self._app_alert, self._app_state = False, ""
+        if (self._app_alert and self.last_network_state == "online"
+                and event.state in ("online", "waiting")):
+            recovering = self._app_state == "recovering"
+            self.status_badge.setText("等待复测" if recovering else "请检查代理")
+            self.status_badge.set_dot(WARN_COLOR)
+            self.status_title.setText("应用复测" if recovering else "直连可用")
+            self.island_title = "应用已有响应 · 等待复测" if recovering else "国内直连可用 · 请检查代理"
+            self.tray.setIcon(self._tray_icon("busy"))
+        elif (self.last_network_state == "online" and event.state in ("online", "waiting")
+              and self._app_state in ("app_only", "direct_only", "checking")):
+            app_only = self._app_state == "app_only"
+            self.status_badge.setText("直连待核实" if app_only else "应用待核实")
+            self.status_badge.set_dot(WARN_COLOR)
+            self.status_title.setText("应用可用" if app_only else "直连可用")
+            self.island_title = "应用可用 · 直连待核实" if app_only else "国内直连可用 · 应用待核实"
         self._refresh_island()
         self.tray.setToolTip('校园网守护 · ' + self.island_title)
 
@@ -1008,9 +1168,12 @@ class GuardianApp:
         self.island.set_countdown(clock(remaining), remaining / total)
 
     def _append_log(self, message: str, level: str='info', persist: bool=True) -> None:
+        message = safe_line(message, (self.config.username, self.config.password))
         if persist:
             self.local_log.write(message, level)
         now = dt.datetime.now()
+        if self.preview:
+            now = now.replace(hour=9, minute=30, second=0, microsecond=0)
         self.log_entries.append((now, message))
         while self.log_entries and (self.log_entries[0][0].date() < now.date() or len(self.log_entries) > self.LOG_VIEW_LIMIT):
             self.log_entries.popleft()

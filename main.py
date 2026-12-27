@@ -63,16 +63,16 @@ def main() -> int:
                 f"已清理 {removed} 个残留缓存文件夹，释放 {cache_dir.format_size(freed)}"
             )
     except (OSError, ValueError) as exc:
-        startup_notes.append(f"缓存文件夹检查失败：{exc}")
+        startup_notes.append(f"缓存文件夹检查失败（{type(exc).__name__}）")
 
     from szu_guardian import data_dir
 
     try:
         settings_dir, moved = data_dir.ensure_data_dir()
         if moved:
-            startup_notes.append(f"已把设置文件（{'、'.join(moved)}）移到 {settings_dir}")
+            startup_notes.append(f"已迁移 {len(moved)} 个设置文件")
     except (OSError, ValueError) as exc:
-        startup_notes.append(f"配置文件夹检查失败：{exc}")
+        startup_notes.append(f"配置文件夹检查失败（{type(exc).__name__}）")
 
     app = GuardianApp(ConfigStore(), launched_by_autostart=args.autostart, handover=args.handover)
     if not guard.listen(lambda message: app.handle_instance_message(message)):

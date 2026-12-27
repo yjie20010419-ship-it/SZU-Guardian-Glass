@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from scenarios import SimulatedLAN, jsonp
-from szu_guardian import direct_network as net
+from szu_guardian import direct_network as net, windows_state as win
 from szu_guardian.monitor import MonitorController
 from szu_guardian.network import NetworkClient, PROBES, PROBE_HOSTS
 from szu_guardian.recovery import Recovery
@@ -38,6 +38,8 @@ class GuardedRouteTests(unittest.TestCase):
         self.dns = self.patches.enter_context(patch.object(net, "query_a_record", side_effect=self.query))
         self.gateway = self.patches.enter_context(patch.object(net, "gateway_reachable", return_value=True))
         self.patches.enter_context(patch.object(net, "windows_adapter_dns_configs", side_effect=lambda: self.adapters))
+        self.patches.enter_context(patch.object(win, "best_route",
+                                    return_value=(self.lan.interface, self.lan.gateway)))
         self.patches.enter_context(patch.object(requests.Session, "get", autospec=True, side_effect=self.get))
         self.patches.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("unexpected socket")))
         self.patches.enter_context(patch.dict("os.environ", {"HTTPS_PROXY": "http://127.0.0.1:1"}))

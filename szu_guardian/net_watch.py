@@ -20,8 +20,11 @@ class AddressChangeWatcher:
         on_change: Callable[[], None],
         settle_seconds: float = 4.0,
         wait_for_change: Callable[[], bool] | None = None,
+        *,
+        on_detected: Callable[[], None] | None = None,
     ):
         self.on_change = on_change
+        self.on_detected = on_detected
         self.settle_seconds = settle_seconds
         self._wait_for_change = wait_for_change or _notify_addr_change
         self._stop = threading.Event()
@@ -45,6 +48,8 @@ class AddressChangeWatcher:
     def _watch(self) -> None:
         while not self._stop.is_set():
             if self._wait_for_change():
+                if self.on_detected:
+                    self.on_detected()
                 self._last_change = time.monotonic()
                 self._pending.set()
             else:

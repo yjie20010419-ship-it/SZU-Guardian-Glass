@@ -402,7 +402,7 @@ class UURecoveryTests(unittest.TestCase):
             ("TCP 127.0.0.1:9 192.168.1.2:1024 ESTABLISHED 222", 1),
             ("TCP [::]:9 [2001:db8::7]:55 ESTABLISHED 222", 1),
             ("UDP 0.0.0.0:1234 *:* 222", None),
-            ("UDP 127.0.0.1:1234 *:* 222", 0),
+            ("UDP 127.0.0.1:1234 *:* 222", None),  # a local forwarder cannot be excluded
             ("TCP 0.0.0.0:8080 0.0.0.0:0 LISTENING 222", 0),
             ("TCP invalid-format 222", None),
             ("", None),

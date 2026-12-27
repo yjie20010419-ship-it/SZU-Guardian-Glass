@@ -8,13 +8,15 @@ from typing import Callable
 from .models import AppConfig
 from .network import NetworkClient
 from .recovery import Recovery
+from .safety import Journal, ProtectionError
 from .uu_remote import RestartResult
 
 UuRestarter = Callable[[Callable[[str], None]], RestartResult]
 
 
 def _connection_settings(config: AppConfig) -> tuple[object, ...]:
-    return (config.username, config.password, config.zone, config.direct_mode)
+    return (config.username, config.password, config.zone, config.direct_mode,
+            config.relogin, config.credential_revision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +27,10 @@ class MonitorEvent:
     latency_ms: int | None = None
     # For "waiting" events: seconds until the next check.
     next_in_seconds: float | None = None
+    duplicates: int = 0
+    app_state: str = ""
+    generation: int = -1
+    issued_at: float = 0
 
 
 class MonitorController:
@@ -50,6 +56,9 @@ class MonitorController:
         *,
         clock: Callable[[], float] = time.monotonic,
         observe_only_seconds: float = 0,
+        journal: Journal | None = None,
+        saved: Callable[[AppConfig], bool] | None = None,
+        flow_factory=None,
     ):
         self.event_callback = event_callback
         self.client_factory = client_factory
@@ -62,7 +71,19 @@ class MonitorController:
         self._lock = threading.Lock()
         self._pending_config: AppConfig | None = None
         self._rebind = threading.Event()
-        self.recovery = Recovery(clock)
+        self.recovery = Recovery(clock, journal)
+        self.flow = None
+        self.generation = 0
+        self._inhibit = threading.Event()
+        self._manual = None
+        if journal is not None:
+            if not saved:
+                raise ValueError("请提供已保存设置的核对方法")
+            if flow_factory is None:
+                from .relogin import ProtectedFlow
+                self.flow = ProtectedFlow(self.recovery, saved)
+            else:
+                self.flow = flow_factory(self.recovery, saved)
         self._observe_until = clock() + observe_only_seconds
         self._uu_next = 0.0
         self._uu_client: NetworkClient | None = None
@@ -70,7 +91,7 @@ class MonitorController:
 
     def actions_cancelled(self) -> bool:
         return (
-            self._stop_event.is_set() or self._rebind.is_set()
+            self._stop_event.is_set() or self._rebind.is_set() or self._inhibit.is_set()
             or self._pending_config is not None or self.recovery.clock() < self._observe_until
         )
 
@@ -95,6 +116,7 @@ class MonitorController:
         if isinstance(client, NetworkClient):
             # A failed probe rebuilds sockets; it must not rebuild retry history.
             client.recovery = self.recovery
+            client.protection = self.flow
             client.cancelled = self.actions_cancelled
             if client.sleeper is time.sleep:
                 client.sleeper = self._stop_event.wait
@@ -109,7 +131,12 @@ class MonitorController:
             if self.running:
                 self._wake_event.set()
                 return
+            self.generation += 1
             self._stop_event.clear()
+            self._inhibit.clear()
+            self._manual = None
+            if self.flow:
+                self.flow.invalidate()
             self._wake_event.clear()
             self._rebind.clear()
             self._pending_config = None
@@ -123,19 +150,58 @@ class MonitorController:
             )
             self._thread.start()
 
+    def inhibit(self) -> None:
+        """Cancel uncommitted work before editing or saving, including on failure."""
+        self.generation += 1
+        self._inhibit.set()
+        self._manual = None
+
+    def request_relogin(self) -> str:
+        """Enqueue one fresh assessment. No second network worker or bypass."""
+        if not self.running or not self.flow or self.actions_cancelled():
+            return "守护未运行、正在交接或设置待保存，请稍后再试"
+        if not self.recovery.lock.acquire(blocking=False):
+            return "正在检测或修复，本次不重复提交"
+        try:
+            with self._lock:
+                if self._manual is not None or self.actions_cancelled():
+                    return "已有待复核请求或守护已暂停"
+                held = self.recovery.journal and self.recovery.journal.record
+                if held and held.campus == "hold":
+                    self._manual = self.recovery.clock() + 90
+                    self._wake_event.set()
+                    return "已请求复核普通登录。不会再次注销"
+                if not self.recovery.armed:
+                    return "需先确认持续断网，普通刷新返回已在线且三轮复测无效后才可复核"
+                self._manual = self.recovery.clock() + 90
+            self._wake_event.set()
+            return "已请求受保护重登，正在按自动守护的相同条件复核"
+        finally:
+            self.recovery.lock.release()
+
     def check_now(self) -> None:
         if self.running:
             self._wake_event.set()
 
+    def invalidate_writes(self) -> None:
+        # This runs directly on the watcher thread. A pending logout
+        # cannot wait for the UI or for address-notification debounce.
+        self.generation += 1
+        self._manual = None
+        self._rebind.set()
+
     def network_changed(self) -> None:
         """Invalidate sockets but let the actual adapter identity decide continuity."""
-        self._rebind.set()
+        self.invalidate_writes()
         self.check_now()
 
     def update_config(self, config: AppConfig) -> None:
         """Hand new settings to the running loop and check right away."""
         with self._lock:
+            self._manual = None
+            self.generation += 1
             self._pending_config = replace(config)
+            self._inhibit.clear()
         self.check_now()
 
     def _take_pending_config(self) -> AppConfig | None:
@@ -144,6 +210,8 @@ class MonitorController:
         return pending
 
     def stop(self) -> None:
+        self._manual = None
+        self.generation += 1
         self._stop_event.set()
         self._wake_event.set()
         thread = self._thread
@@ -167,16 +235,34 @@ class MonitorController:
             self._wake_event.clear()
             if self._rebind.is_set():
                 self._rebind.clear()
+                if self.flow:
+                    self.flow.invalidate()
+                    try:
+                        self.flow.abandon()
+                    except ProtectionError:
+                        self._emit(MonitorEvent("note", "取消补登未保存，恢复读写后会先取消，期间不自动补登"))
+                    uu_restart_owed = False
                 client = self._client()
             pending = self._take_pending_config()
             if pending is not None:
                 if _connection_settings(pending) != _connection_settings(config):
                     self.recovery.reset_evidence()
+                    if self.flow:
+                        self.flow.invalidate()
                     uu_restart_owed = False
                     client = self._client()
                 if not pending.restart_uu_remote:
                     uu_restart_owed = False
                 config = pending
+            with self._lock:
+                request, self._manual = self._manual, None
+            if self.flow:
+                self.flow.manual = request is not None and request >= self.recovery.clock()
+            if request is not None and request >= self.recovery.clock():
+                self._emit(MonitorEvent("note", "手动请求已进入本轮安全复核"))
+            generation = self.generation
+            app_state = ""
+            check_started = self.recovery.clock()
             try:
                 result = client.ensure_connected(
                     config,
@@ -184,9 +270,24 @@ class MonitorController:
                         MonitorEvent("reconnecting", message, "warning")
                     ),
                 )
+                if self.flow and generation != self.generation:
+                    self.flow.invalidate()
+                    uu_restart_owed = False
+                    if not self._inhibit.is_set():
+                        continue
+                app_state = getattr(result, "app_state", "")
                 for note in getattr(result, "notes", ()):
                     self._emit(MonitorEvent("note", note))
                 adapter = getattr(getattr(client, "direct_route", None), "adapter", None)
+                if self.flow:
+                    count = self.recovery.duplicates
+                    detail = result.message
+                    if count and "外网仍不可用" in detail:
+                        detail = "普通刷新后仍全断，下轮复核远控与本机身份"
+                    elif detail.startswith(("认证在线，但", "直连外网不可用")):
+                        detail = detail.rsplit("；", 1)[-1]
+                    self._emit(MonitorEvent("protection", detail, duplicates=count, app_state=app_state,
+                                            generation=generation, issued_at=time.monotonic()))
                 if not result.check_uu or (
                     uu_restart_owed and uu_route != adapter and (adapter or result.connected)
                 ):
@@ -233,16 +334,29 @@ class MonitorController:
             if self._stop_event.is_set():
                 break
             delay = self.next_delay(config, failures)
+            if self.recovery.fast and (not failures or failures == 1 and not self.recovery.count):
+                # The outage can begin just after the first successful
+                # request, while sibling probes are still waiting. Charge
+                # their time to this poll. Never spin after an unusually
+                # long check (e.g. waking the machine or restarting UU).
+                cost = max(0, int(self.recovery.clock() - check_started))
+                delay = min(delay, max(10, self.recovery.HEALTHY_POLL - cost))
+            if app_state in ("checking", "recovering", "alert", "uncertain"):
+                delay = min(delay, 60 if app_state in ("checking", "recovering") else 120)
             if failures:
                 delay = self.recovery.check_delay(delay)
                 text = f"{delay:g} 秒后复查（连续第 {failures} 次异常）"
             else:
-                text = f"下次检测将在 {config.interval_minutes} 分钟内进行"
+                text = (f"{delay:g} 秒后复查应用路径" if app_state in ("checking", "recovering", "alert", "uncertain")
+                        else f"安全重登已开启，{delay:g} 秒后检测" if self.recovery.fast
+                        else f"下次检测将在 {config.interval_minutes} 分钟内进行")
             self._emit(MonitorEvent("waiting", text, next_in_seconds=delay))
             wait_reason = self._wait_until_next_check(delay)
             if wait_reason == "stop" or self._stop_event.is_set():
                 break
             if wait_reason == "resume":
+                if self.flow:
+                    self.flow.invalidate()
                 self.recovery.reset_evidence()
                 uu_restart_owed = False
                 client = self._client()
@@ -255,6 +369,11 @@ class MonitorController:
                 )
             else:
                 self._emit(MonitorEvent("checking", "正在检测网络状态…"))
+        if self.flow and self._stop_event.is_set():
+            try:
+                self.flow.abandon()
+            except (OSError, ProtectionError):
+                self._emit(MonitorEvent("note", "取消补登未保存，请保持暂停，重启前核对存储和校园登录"))
         self._emit(MonitorEvent("stopped", "监控已停止"))
 
     def _restart_uu_remote(

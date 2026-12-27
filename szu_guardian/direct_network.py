@@ -7,7 +7,10 @@ import socket
 import struct
 import sys
 import time
+from threading import BoundedSemaphore
 from dataclasses import dataclass, field
+from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -21,6 +24,11 @@ from urllib3.exceptions import NameResolutionError
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 PREFERRED_CAMPUS_NETWORK = ipaddress.ip_network("172.30.0.0/16")
 CACHE_SECONDS = 600.0
+# Only web probes use these slots. Portal operations stay on the owner thread.
+# Five direct checks (three HTTP and two HTTPS), with two IPv4 attempts
+# each. Give each a place even when every connection is waiting on headers.
+# Each group joins all workers. Further answers share each name's two slots.
+_WEB_SLOTS = BoundedSemaphore(10)
 DIRECT_DNS_SERVERS = (
     "192.168.247.6",
     "223.5.5.5",
@@ -47,6 +55,8 @@ class AdapterDnsConfig:
     if_index: int = 0
     gateway: str = ""
     hardware: bool = False
+    identity: bytes = field(default=b"", repr=False)
+    mac: bytes = field(default=b"", repr=False)
 
     @property
     def usable(self) -> bool:
@@ -206,7 +216,10 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
             return None
         return socket.inet_ntoa(raw[4:8])
 
-    get_adapters_addresses = ctypes.windll.iphlpapi.GetAdaptersAddresses
+    # This function defines its ctypes structures locally. A cached
+    # windll function would share mutable argtypes across concurrent web
+    # probes and occasionally reject a different thread's pointer type.
+    get_adapters_addresses = ctypes.WinDLL("iphlpapi", use_last_error=True).GetAdaptersAddresses
     get_adapters_addresses.argtypes = [
         wintypes.ULONG,
         wintypes.ULONG,
@@ -267,7 +280,8 @@ def windows_adapter_dns_configs() -> list[AdapterDnsConfig]:
                             dns_servers=tuple(dict.fromkeys(dns_servers)),
                             if_index=current.IfIndex,
                             gateway=gateway,
-                            hardware=True,
+                            hardware=True, identity=current.AdapterName or b"",
+                            mac=bytes(current.PhysicalAddress[:current.PhysicalAddressLength]),
                         )
                     )
                 unicast_address = unicast_address.contents.Next
@@ -380,6 +394,59 @@ def local_ipv4_candidates() -> list[str]:
     return valid
 
 
+@dataclass
+class WireGate:
+    source: str
+    peer: str
+    check_now: Callable[[], None]
+    used: bool = False
+
+    def check(self, host, sock, data):
+        if (self.used or host != "net.szu.edu.cn" or not isinstance(data, bytes)
+                or not data.startswith(b"GET /cgi-bin/srun_portal?")
+                or sock.getsockname()[0] != self.source or sock.getpeername()[:2] != (self.peer, 443)):
+            raise DirectNetworkError("认证连接身份或发送次数异常")
+        self.used = True
+        # The last read-only check uses a separate verified portal socket.
+        # Its GET must not be mistaken for a replay of this guarded write.
+        token = _pending_write.set(None)
+        try:
+            self.check_now()
+        finally:
+            _pending_write.reset(token)
+
+
+_pending_write: ContextVar[WireGate | None] = ContextVar("campus_write", default=None)
+
+
+def guarded_get(session, base, path, params, expected_ip, before_write):
+    """Require a verified, explicitly bound session. Never retry this GET."""
+    if (base != "https://net.szu.edu.cn" or path != "/cgi-bin/srun_portal"
+            or session.verify is not True or session.trust_env or session.proxies
+            or session.auth or params.get("ip") != expected_ip or not expected_ip
+            or params.get("action") not in ("login", "logout") or _pending_write.get()):
+        raise DirectNetworkError("重登请求身份不完整")
+    adapter = session.get_adapter(base)
+    if (not isinstance(adapter, SourceAddressAdapter) or not adapter.if_index
+            or adapter.source_ip != expected_ip or not adapter.resolver
+            or adapter.max_retries.total != 0):
+        raise DirectNetworkError("认证连接未绑定物理网卡")
+    peer = adapter.resolver("net.szu.edu.cn")
+    if not _valid_source_ipv4(peer):
+        raise DirectNetworkError("认证服务地址不在校内")
+    gate = WireGate(expected_ip, peer, before_write)
+    token = _pending_write.set(gate)
+    try:
+        result = session.get(base + path, params=params, headers={
+            "Connection": "close", "Cache-Control": "no-store",
+        }, allow_redirects=False, timeout=(3, 6))
+        if not gate.used:
+            raise DirectNetworkError("未确认直连发送条件")
+        return result
+    finally:
+        _pending_write.reset(token)
+
+
 Resolver = Callable[[str], str]
 
 
@@ -392,6 +459,16 @@ def _resolving_connection(base: type, resolver: Resolver) -> type:
     """
 
     class ResolvingConnection(base):  # type: ignore[misc, valid-type]
+        def send(self, data):
+            # Requests may spend seconds opening a TLS connection. Check
+            # again after the handshake, before writing the one GET.
+            gate = _pending_write.get()
+            if gate:
+                if self.sock is None:
+                    self.connect()
+                gate.check(self.host, self.sock, data)
+            return super().send(data)
+
         def _new_conn(self):  # noqa: ANN202 - mirrors urllib3
             hostname = self._dns_host
             try:
@@ -561,9 +638,9 @@ class DirectRoute:
             if any(not ipaddress.ip_address(ip).is_global or not _valid_dns_ipv4(ip)
                    for ip in addresses):
                 raise DirectNetworkError("检测域名解析为虚拟或内网地址")
-            destinations.add(addresses[0])
-        if probe_hosts and len(destinations) != len(probe_hosts):
-            raise DirectNetworkError("多个检测域名解析至相同地址，可能受到代理干扰")
+            if destinations.intersection(addresses):
+                raise DirectNetworkError("多个检测域名解析至相同地址，可能受到代理干扰")
+            destinations.update(addresses)
 
     def current(self) -> bool:
         return bool(
@@ -571,6 +648,56 @@ class DirectRoute:
             and self.dns_servers == self.adapter.dns_servers
             and self.adapter in windows_adapter_dns_configs()
         )
+
+    def fresh_answers(self, names) -> bool:
+        now = time.monotonic()
+        return all(host in self._cache and 0 <= now - self._cached_at.get(host, -CACHE_SECONDS)
+                   <= CACHE_SECONDS - 30 for host in names)
+
+    def public_answers(self, host: str) -> tuple[str, ...]:
+        """Validate *every* A answer. Never truncate a set to prove an outage."""
+        from .windows_state import best_route
+        addresses = tuple(dict.fromkeys(self.resolve(host)))
+        if not self.adapter or not 1 <= len(addresses) <= 8:
+            raise DirectNetworkError("直连地址数量无法在时限内全面核实")
+        for address in addresses:
+            if (not _valid_dns_ipv4(address) or not ipaddress.ip_address(address).is_global
+                    or best_route(address, self.source_ip, self.adapter.if_index)
+                        != (self.adapter.if_index, self.adapter.gateway)):
+                raise DirectNetworkError("检测地址或物理出口无法核对")
+        return addresses
+
+    def each_public(self, host: str, visit):
+        """One fresh, source-bound GET per valid public A, retaining hostname/SNI."""
+        start = time.monotonic()
+        addresses = self.public_answers(host)
+
+        def one(address):
+            def pinned(query):
+                if query.casefold() != host.casefold():
+                    raise DirectNetworkError("探测主机发生变化")
+                return address
+
+            left = 10 - (time.monotonic() - start)
+            if not 0 < left <= 10 or not _WEB_SLOTS.acquire(timeout=left):
+                raise DirectNetworkError("备选地址未能及时核实")
+            try:
+                if time.monotonic() - start >= 10:
+                    raise DirectNetworkError("本组探测已过期")
+                with create_bound_session(self.source_ip, pinned, if_index=self.adapter.if_index) as session:
+                    return visit(session)
+            finally:
+                _WEB_SLOTS.release()
+
+        if len(addresses) == 1:
+            replies = [one(addresses[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(2, len(addresses)), thread_name_prefix="guardian-ip") as pool:
+                replies = list(pool.map(one, addresses))
+        if (not 0 <= time.monotonic() - start <= 10 or not self.current()
+                or addresses != self.public_answers(host)):
+            raise DirectNetworkError("探测超时或备选地址与路由已变化")
+        return replies
 
     def session(self) -> requests.Session:
         """Session bound to the campus adapter that resolves names with the
