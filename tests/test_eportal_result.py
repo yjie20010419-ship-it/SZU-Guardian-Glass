@@ -1,4 +1,5 @@
 """Synthetic ePortal responses, real controller and log. Never authorize UU on a send alone."""
+from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -25,13 +26,13 @@ REPLIES = (
 
 
 class EportalOutcomeTests(TestCase):
-    def replay(self, zone, variant, http, body, *, deferred=False):
+    def replay(self, zone, variant, http, body, *, deferred=False, transition=""):
         from test_eportal_limits import EportalLimitTests
         lab, received = EportalLimitTests.portal(
             self, zone, http, "600" if http == 429 else None, body, restored=not deferred)
         portal = requests.Session.send
         ensure = network.NetworkClient.ensure_connected
-        results = []
+        results, callback_counts = [], []
 
         def send(session, request, **kw):
             response = portal(session, request, **kw)
@@ -45,13 +46,36 @@ class EportalOutcomeTests(TestCase):
             return result
 
         def after_poll(n):
+            callback_counts.append(lab.uu_calls)
             if deferred and n == 1:
-                # The next check must not inherit an unverified restart.
-                lab.online = True
+                lab.online = variant == "accepted"
                 lab.direct = lab.app = "ok"
+                if transition == "change":
+                    lab.adapter = replace(lab.adapter, identity=b"another-adapter")
+                elif transition == "unknown":
+                    lab.hardware = False
+                elif transition == "disabled":
+                    lab.config = replace(lab.config, restart_uu_remote=False)
+                    lab.store.save(lab.config)
+                    lab.controller.update_config(lab.config)
+                elif transition == "rebind":
+                    lab.controller.network_changed()
+                elif transition == "single":
+                    lab.app = "timeout"
+                elif transition == "account":
+                    lab.user = "someone-else"
+            elif n == 2:
+                lab.hardware = True
+                lab.app = "ok"
+                lab.user = lab.config.username
 
         with patch.object(requests.Session, "send", send), patch.object(network.NetworkClient, "ensure_connected", check):
-            lab.run(3, after_poll)
+            if transition == "restart":
+                lab.run(1, after_poll)
+                lab.restart()
+                lab.run(2, lambda n: after_poll(n + 1))
+            else:
+                lab.run(3, after_poll)
         self.assertEqual(len(received), 1)
         self.assertEqual(lab.actions, ["eportal"])
         self.assertEqual(len(results), 3)
@@ -64,7 +88,8 @@ class EportalOutcomeTests(TestCase):
                     calls=lab.uu_calls, submitted=len(received), refused=bool(book.refused),
                     limit=round(book.next_login - lab.epoch - received[0], 3),
                     normal_after=results[-1].connected, credited="已自动重连" in lab.summary(),
-                    message=first.message)
+                    message=first.message, callback_counts=callback_counts,
+                    reports=[r.reconnected for r in results])
 
     def test_acceptance_and_verified_access_are_both_required_in_either_zone(self):
         for zone in (ZONE_DORMITORY, ZONE_AUTO):
@@ -95,6 +120,21 @@ class EportalOutcomeTests(TestCase):
                         self.assertFalse(row["connected"] or row["check_uu"] or row["confirmed"])
                         self.assertTrue(row["normal_after"])
                         self.assertFalse(row["calls"] or row["credited"])
+                    finally:
+                        self.doCleanups()
+
+    def test_only_a_confirmed_login_can_queue_one_same_network_check(self):
+        for zone in (ZONE_DORMITORY, ZONE_AUTO):
+            changes = ("", "change", "unknown", "disabled", "rebind", "restart", "single")
+            if zone == ZONE_AUTO:
+                changes += ("account",)
+            for change in changes:
+                with self.subTest(zone=zone, change=change):
+                    try:
+                        row = self.replay(zone, *REPLIES[-1], deferred=True, transition=change)
+                        self.assertFalse(row["connected"] or row["credited"] or any(row["reports"]))
+                        self.assertTrue(row["attempted"])
+                        self.assertEqual(row["callback_counts"], [0, 0, 0] if change else [0, 1, 1])
                     finally:
                         self.doCleanups()
 

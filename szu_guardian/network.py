@@ -1017,7 +1017,9 @@ class NetworkClient:
         return ConnectionResult(
             False, f"{login_message}，外网仍不可用（{verified.message}{recheck}）；{state.blocked(refresh)}",
             login_attempted=self._submitted, notes=tuple(notes),
-            # A later poll can independently verify domestic access. It
-            # must not inherit an ePortal restart from this failed check.
-            check_uu=teaching and not self.protection,
+            # Only an explicitly accepted ePortal submission can leave a
+            # pending health check. The monitor still requires the same
+            # adapter and a separate verified recovery before invoking UU.
+            check_uu=(not self.protection if teaching else
+                      self._submitted and self._accepted and self._can_submit()),
         )
