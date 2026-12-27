@@ -152,6 +152,27 @@ def simulate(case, mode="response", *, interval=5, upgrade=False, phase=0,
 
 
 class FastRecoveryTests(unittest.TestCase):
+    def test_five_sequential_application_timeouts_exceed_the_pair_estimate_before_logout(self):
+        lab = Lab(self, intercepted=True)
+        lab.proxy_port = 0
+        lab.app_address_count = 5
+        paths._app_addresses.side_effect = lambda _: tuple(f"198.18.1.{i+1}" for i in range(5))
+        lab.portal_delay, lab.delay = .1, None
+        lab.direct = lab.app = "ok"
+        samples = []
+        def observe(step):
+            if step == 1:
+                lab.direct = lab.app = "timeout"
+            samples.append(lab.clock())
+        lab.run(38, observe)
+        self.assertGreater(samples[-1] - samples[0], 3600)
+        self.assertIn("复核耗时过长，暂时无法保证完成补登", lab.summary())
+        self.assertIn("30 秒后重新核对一次", lab.summary())
+        self.assertEqual({n for _, n, _ in lab.app_attempts}, set(range(5)))
+        self.assertEqual(set(lab.actions), {"refresh"})
+        self.assertEqual(lab.state.journal.load().campus_until, 0)
+        self.assertFalse(lab.violations or lab.uu_calls)
+
     def test_true_outage_after_healthy_round_across_phases_settings_and_socket_costs(self):
         for mode, minutes, old, phase, risk in (
             ("response", 5, False, 0, "none"),

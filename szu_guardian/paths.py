@@ -103,6 +103,18 @@ class Diagnosis:
         return self.direct is self.app is Quality.UP
 
     @property
+    def verified_up(self):
+        return bool(self.good and self.routing and self.routing.verified)
+
+    @property
+    def partial_state(self):
+        if self.direct is Quality.UP and self.app is not Quality.UP:
+            return "direct_only"
+        if self.app is Quality.UP and self.direct is not Quality.UP:
+            return "app_only"
+        return ""
+
+    @property
     def down(self):
         # A verified local proxy may return an explicit gateway error for
         # every target instead of a timeout. Only the separate, physical

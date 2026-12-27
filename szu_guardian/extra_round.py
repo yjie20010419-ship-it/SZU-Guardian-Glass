@@ -247,14 +247,13 @@ class ExtraRound:
         notes.append(report.label())
         if (client.cancelled() or not route.current() or not 0 <= self.state.clock() - started <= 45):
             return self._result("复核期间已暂停、换网或超时，等待重新检测", notes)
-        if report.good:
+        if report.verified_up:
             self.state.recovered()
             return ConnectionResult(True, "网络连接正常，国内直连与应用均已复测通过。认证页仍显示离线，暂不登录",
                                     notes=tuple(notes), check_uu=False)
         if not report.ordinary_outage(current.dormitory_only):
-            available = report.app is Quality.UP or report.direct is Quality.UP
-            return ConnectionResult(available, report.label() + "。未确认新的整体断网，暂不登录",
-                                    notes=tuple(notes), check_uu=False)
+            return ConnectionResult(bool(report.partial_state), report.label() + "。未确认新的整体断网，暂不登录",
+                                    notes=tuple(notes), check_uu=False, app_state=report.partial_state)
         if not current.all_unreachable and not (current.dormitory_only and cfg.zone == ZONE_AUTO):
             return self._result("认证入口存在冲突或可用路径，等待重新检测", notes)
         if at_wire:

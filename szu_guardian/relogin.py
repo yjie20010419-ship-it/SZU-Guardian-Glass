@@ -132,14 +132,18 @@ class ProtectedFlow:
         if not 0 <= self.state.clock() - sampled <= 45:
             self.invalidate()
             return client._skip(current, notes, "国内路径样本过期，等待新一轮检测")
-        if not route.current() or client.cancelled() and not current.connected:
+        if not route.current() or client.cancelled():
             self.invalidate()
             return client._skip(current, notes, "网络或设置已变化")
         if current.connected or diagnosis.app is Quality.UP:
             advice = self.advisory.sample(route, status, diagnosis)
-            if (current.connected and diagnosis.good and not advice
-                    and diagnosis.routing and diagnosis.routing.verified):
-                return None
+            if diagnosis.verified_up:
+                if current.connected and not advice:
+                    return None
+                # The advisory may need another healthy sample to clear.
+                # The first verified dual success already ends the outage.
+                result = self._available(current, diagnosis, advice, notes)
+                return replace(result, message="网络连接正常。" + result.message, app_state=advice)
             return self._available(current, diagnosis, advice, notes)
         self.advisory.reset()
         notes.append(diagnosis.label())

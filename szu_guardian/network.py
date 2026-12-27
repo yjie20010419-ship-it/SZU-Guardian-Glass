@@ -350,9 +350,11 @@ class NetworkClient:
         )
 
     def _can_submit(self) -> bool:
+        return self._current_route(self.direct_route)
+
+    def _current_route(self, route) -> bool:
         return (
-            not self.cancelled() and self.direct_route is not None
-            and self.direct_route.current()
+            not self.cancelled() and route is not None and route.current()
             and (not self.protection or self._settings is not None and self.protection.saved(self._settings))
             and (self._refresh_since is None or 0 <= self.recovery.clock() - self._refresh_since <= 45)
         )
@@ -573,7 +575,7 @@ class NetworkClient:
             return ConnectionResult(False, str(exc), check_uu=False)
         except DirectNetworkError as exc:
             state.reset_evidence()
-            return ConnectionResult(False, f"检测或重连失败：{exc}；不提交认证")
+            return ConnectionResult(False, f"校园出口未确认。{exc}。不提交认证", check_uu=False)
         except Exception:
             state.reset_evidence()
             raise
@@ -642,15 +644,18 @@ class NetworkClient:
                 decision = self.protection.assess(self, config, status, current, notes, progress)
                 if decision is not None:
                     return decision
+                if self.protection.report is None:
+                    # No verified local teaching session, or forced binding
+                    # disabled. A successful ordinary check may bypass the
+                    # system proxy. Measure availability without authenticating.
+                    self.recovery.reset_evidence()
+                    decision = self._access_guard(notes, connected=current.connected)
+                    if decision is not None:
+                        return decision
+                    return self._healthy(replace(current, check_uu=False), notes)
             if current.connected:
-                if not teaching and self.protection and (self.direct_route or self.recovery.journal.record.failures):
-                    # Reopen the same physical check used for a prior login
-                    # even if the ordinary health probe was unbound.
-                    if not self.direct_route:
-                        self._configure_direct(True)
-                    # A successful bound probe says nothing about the path
-                    # used by applications, even after a cold restart.
-                    partial = self._dormitory_guard(notes, connected=True)
+                if not teaching and self.protection:
+                    partial = self._access_guard(notes, connected=True)
                     if partial is not None:
                         return partial
                 return self._healthy(replace(
@@ -662,6 +667,10 @@ class NetworkClient:
             if config.zone != ZONE_DORMITORY:
                 return self._skip(current, notes, "无法确认认证状态")
             if not (current.dormitory_portal or current.all_unreachable):
+                if self.protection:
+                    # A partial or unreadable entry probe cannot authorize
+                    # ePortal. Check actual access without scheduling UU.
+                    return self._access_guard(notes, connected=False)
                 return self._skip(current, notes, "未确认宿舍认证入口或整体断网")
 
         # Legacy explicit offline login still goes first, but a failed
@@ -697,6 +706,10 @@ class NetworkClient:
 
     def _skip(self, current: ConnectionResult, notes: list[str], reason: str) -> ConnectionResult:
         self.recovery.reset_evidence()
+        if current.connected:
+            # A stale or cancelled positive probe must not keep its success
+            # marker in the log or release a pending UU callback.
+            return ConnectionResult(False, reason, check_uu=False, notes=tuple(notes))
         return replace(current, message=f"{current.message}；{reason}，不提交认证", notes=tuple(notes))
 
     def _owner_problem(self, status: SrunStatus | None) -> str:
@@ -752,6 +765,11 @@ class NetworkClient:
             verified = self.check_connection()
             if verified.connected:
                 notes.append("直连即时复核通过，取消本轮刷新")
+                if self.protection:
+                    state.reset_evidence()
+                    partial = self._access_guard(notes, connected=True)
+                    if partial is not None:
+                        return partial
                 return self._healthy(verified, notes)
             if not verified.all_unreachable:
                 return self._skip(verified, notes, "直连复核未确认整体断网")
@@ -796,36 +814,57 @@ class NetworkClient:
         return self._send_attempt(config, notes, progress, refresh=refresh)
 
     def _dormitory_guard(self, notes, *, connected, waiting="", submitted=False):
-        """Only two verified paths can end an outage. Either one vetoes login."""
+        """Only the ordinary ePortal preflight can authorize a new login."""
+        return self._access_guard(notes, connected=connected, waiting=waiting, submitted=submitted,
+                                  allow_login=not connected and not waiting)
+
+    def _access_guard(self, notes, *, connected, waiting="", submitted=False, allow_login=False):
+        """Require fresh physical and application evidence before recovery.
+
+        None lets the caller finish an already successful check, or continue
+        a separately authorized ePortal login. No cached fault count, status
+        reply or discovery of an adapter constitutes proof of recovery.
+        """
         suffix = f"。{waiting}。{self.recovery.blocked(False)}" if waiting else ""
 
-        def observe(available, message):
-            return ConnectionResult(available, message + suffix, notes=tuple(notes),
+        def observe(available, message, app_state=""):
+            return ConnectionResult(available, message + suffix, notes=tuple(notes), app_state=app_state,
                                     login_attempted=submitted, check_uu=False)
 
-        if not self.protection or not self._can_submit():
-            return observe(False, "未核实宿舍区国内访问，暂缓操作")
         started = self.recovery.clock()
-        report = self.protection.paths(self.direct_route, outage=not connected, regions=True)
+        route = self.direct_route
+        if not route and not allow_login and self._allow_direct_setup and not self.cancelled():
+            # Read-only diagnosis. Do not bind the ordinary session or
+            # change the route used for authentication when the option is off.
+            try:
+                route = DirectRoute.discover()
+            except (OSError, ValueError):
+                return observe(False, "无法核实物理校园出口，等待复测")
+        if not self.protection or not self._current_route(route):
+            return observe(False, "未核实国内访问，暂缓操作")
+        report = self.protection.paths(route, outage=not connected, regions=True)
         notes.append(report.label())
-        if not self._can_submit() or not 0 <= self.recovery.clock() - started <= 45:
+        if not self._current_route(route) or not 0 <= self.recovery.clock() - started <= 45:
             return observe(False, "网络变化或复测超时，暂缓操作")
-        if report.good:
+        if report.verified_up:
             if connected and not waiting:
                 return None  # complete the caller's ordinary success handling
             self.recovery.recovered()
             return observe(True, "网络连接正常，国内直连与应用均已恢复")
-        if Quality.UP in (report.direct, report.app):
-            return observe(True, report.label() + "。尚未确认两路均恢复，保留现有连接")
+        if report.partial_state:
+            return observe(True, report.label() + "。尚未确认两路均恢复，保留现有连接", report.partial_state)
+        if not report.routing or not report.routing.verified:
+            return observe(False, "国内访问路径尚未核实，等待复测")
         if connected or Quality.PARTIAL in (report.direct, report.app):
-            return observe(False, report.label() + "。部分目标有响应，等待复测")
-        if waiting:
+            return observe(False, report.label() + "。检测结果不一致，等待复测")
+        if not allow_login:
             # A service limit or an ePortal redirect alone does not establish
             # an outage for a user who explicitly selected the dormitory.
-            if (report.routing and report.routing.verified
-                    and report.direct is report.app is Quality.DOWN):
+            if report.direct is report.app is Quality.DOWN:
                 return observe(False, "直连外网不可用，国内应用也未测通")
             return observe(False, report.label())
+        if not (report.ordinary_outage(True) or report.down):
+            return observe(False, report.label() + "。未确认宿舍区断网，暂不认证")
         return None  # keep the ordinary ePortal decision and fixed endpoint
 
     def _send_attempt(self, config, notes, progress, *, refresh):
@@ -903,23 +942,19 @@ class NetworkClient:
                 )
             verified = self.check_connection()
             if verified.connected:
-                if not teaching and self.protection:
-                    partial = self._dormitory_guard(notes, connected=True, submitted=self._submitted)
-                    if partial is not None:
-                        return partial
                 ownership = self._teaching_status(config, notes) if teaching else None
                 verified_owner = not teaching or not self._owner_problem(ownership)
+                if self.protection:
+                    partial = self._access_guard(notes, connected=True, submitted=self._submitted)
+                    if partial is not None:
+                        state.reset_evidence()
+                        return partial
                 state.recovered()
-                if self.protection and teaching:
-                    report = self.protection.paths(self.direct_route)
-                    notes.append(report.label())
-                    if not report.good:
-                        return ConnectionResult(False, "外网部分目标已响应，两条国内路径尚未同时确认，请检查应用代理或校园网",
-                                                notes=tuple(notes), check_uu=False, login_attempted=self._submitted)
-                    if not (self._accepted and self._submitted and verified_owner):
-                        return ConnectionResult(True, "国内访问已恢复，未确认本次登录建立了新会话",
-                                                verified.latency_ms, login_attempted=self._submitted,
-                                                check_uu=False, notes=tuple(notes))
+                if (self.protection and teaching
+                        and not (self._accepted and self._submitted and verified_owner)):
+                    return ConnectionResult(True, "国内访问已恢复，未确认本次登录建立了新会话",
+                                            verified.latency_ms, login_attempted=self._submitted,
+                                            check_uu=False, notes=tuple(notes))
                 return ConnectionResult(
                     True, "已自动重连，网络恢复正常（外网复测通过）" if self._submitted else "网络连接正常（复测通过）",
                     verified.latency_ms, reconnected=self._submitted, login_attempted=self._submitted,
