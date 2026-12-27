@@ -366,6 +366,18 @@ def final_paths(route: DirectRoute, expected: Diagnosis, *, offline: bool) -> bo
     return all(_expected_failure(direct, outcome, expected) for direct, outcome in answers)
 
 
+def application_returned(route: DirectRoute, expected: Routing) -> bool:
+    """A bounded app-only recovery veto after the full two-path measurement."""
+    if not route.current() or not route.fresh_answers(DOMESTIC):
+        return True
+    with ThreadPoolExecutor(max_workers=len(DOMESTIC) * 2, thread_name_prefix="guardian-app") as pool:
+        work = [pool.submit(_one, route, expected, host, direct=False, tls=tls,
+                            veto_timeout=VETO_CONNECT) for host in DOMESTIC for tls in (True, False)]
+        observations = [job.result() for job in work]
+    return (not route.current() or any(result not in (None, Quality.DOWN, Quality.PROXY_ERROR)
+                                        for result in observations))
+
+
 def recovery_seen(route: DirectRoute, expected: Diagnosis, *, offline: bool, timeout: float) -> bool:
     """An extra veto after a slow last identity read, never outage evidence.
 

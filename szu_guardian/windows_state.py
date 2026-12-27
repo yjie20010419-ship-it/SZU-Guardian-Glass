@@ -32,19 +32,39 @@ def single_adapter(adapter):
 
 
 def best_route(destination: str, source: str = "", index: int = 0) -> tuple[int, str]:
-    """GetBestRoute2 for a specific IPv4 interface, or the OS default route."""
+    """GetBestRoute2 for a pinned IPv4 route or the OS's IPv4/IPv6 choice."""
+    family = socket.AF_INET6 if ":" in destination else socket.AF_INET
+    if family == socket.AF_INET6 and source:
+        raise OSError("不支持指定 IPv6 源地址")
     def address(ip):
-        return c.create_string_buffer(struct.pack("<HH4s20x", socket.AF_INET, 0, socket.inet_aton(ip)), 28)
+        if family == socket.AF_INET6:
+            return c.create_string_buffer(struct.pack("<HHI16sI", family, 0, 0,
+                                                      socket.inet_pton(family, ip), 0), 28)
+        return c.create_string_buffer(struct.pack("<HH4s20x", family, 0, socket.inet_aton(ip)), 28)
     # MIB_IPFORWARD_ROW2 starts with NET_LUID(8), index(4),
     # IP_ADDRESS_PREFIX(32), SOCKADDR_INET(28). Space for the entire row.
     row, chosen = c.create_string_buffer(256), c.create_string_buffer(28)
     call = api(dll("iphlpapi"), "GetBestRoute2", w.ULONG, c.c_void_p, w.ULONG, c.c_void_p,
                c.c_void_p, w.ULONG, c.c_void_p, c.c_void_p)
     if (call(None, index, address(source) if source else None, address(destination), 0, row, chosen)
-            or struct.unpack_from("<H", chosen)[0] != socket.AF_INET
+            or struct.unpack_from("<H", chosen)[0] != family
             or (source and socket.inet_ntoa(chosen[4:8]) != source)):
         raise OSError("无法核实出接口")
-    return struct.unpack_from("<I", row, 8)[0], socket.inet_ntoa(row[48:52])
+    interface = struct.unpack_from("<I", row, 8)[0]
+    if family == socket.AF_INET6:
+        return interface, socket.inet_ntop(family, row[52:68])
+    return interface, socket.inet_ntoa(row[48:52])
+
+
+class TunnelIndex(int):
+    """Keep the interface extension data with this single GetIfEntry2 reading."""
+    def __new__(cls, index, luid, guid):
+        item = super().__new__(cls, index)
+        item.binding = (int(index), luid, bytes(guid))
+        return item
+
+    def __getnewargs__(self):
+        return self.binding
 
 
 def tun_index() -> int:
@@ -62,9 +82,16 @@ def tun_index() -> int:
     if api(ip, "GetIfEntry2", w.ULONG, c.c_void_p)(row):
         raise OSError("不能检查接口状态")
     # offsetof(MIB_IF_ROW2, OperStatus) = 1156 on Windows.
-    if row[1152] == b"\x00" and struct.unpack_from("<I", row, 8)[0] == 0:
-        raise OSError("虚拟网卡编号缺失")
-    return struct.unpack_from("<I", row, 8)[0] if struct.unpack_from("<I", row, 1156)[0] == 1 else 0
+    index = struct.unpack_from("<I", row, 8)[0]
+    guid = row[12:28]
+    if not index or not any(guid) or struct.unpack_from("<Q", row, 0)[0] != luid.value:
+        raise OSError("虚拟网卡身份缺失")
+    status = struct.unpack_from("<I", row, 1156)[0]
+    if status in (2, 6, 7):
+        return 0
+    if status != 1:
+        raise OSError("暂不能确认虚拟网卡是否仍接管")
+    return TunnelIndex(index, luid.value, guid)
 
 
 @dataclass(frozen=True, repr=False)
@@ -126,11 +153,12 @@ def processes() -> dict[int, Process]:
     return output
 
 
-def owned_image(process: Process) -> Path:
+def owned_image(process: Process, *, held=None) -> Path:
     """Check creation time, session, SID and canonical local image path."""
     k, adv = dll("kernel32"), dll("advapi32")
     close = api(k, "CloseHandle", w.BOOL, w.HANDLE)
-    handle = api(k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)(0x1000, False, process.pid)
+    handle = held if held is not None else api(
+        k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)(0x1000, False, process.pid)
     if not handle:
         raise OSError("无法读取实例")
     def sid(h):
@@ -146,13 +174,16 @@ def owned_image(process: Process) -> Path:
         finally:
             close(token)
     try:
+        if held is not None and api(k, "GetProcessId", w.DWORD, w.HANDLE)(handle) != process.pid:
+            raise OSError("进程句柄与实例不符")
         local, other = sid(w.HANDLE(-1)), sid(handle)
         if not api(adv, "EqualSid", w.BOOL, c.c_void_p, c.c_void_p)(
                 c.c_void_p.from_buffer(local), c.c_void_p.from_buffer(other)):
             raise OSError("实例不属于本用户")
         session, born = w.DWORD(), c.c_uint64()
         times = [c.c_uint64() for _ in range(3)]
-        if (not k.ProcessIdToSessionId(os.getpid(), c.byref(session)) or session.value != process.session
+        session_of = api(k, "ProcessIdToSessionId", w.BOOL, w.DWORD, c.POINTER(w.DWORD))
+        if (not session_of(os.getpid(), c.byref(session)) or session.value != process.session
                 or not api(k, "GetProcessTimes", w.BOOL, w.HANDLE, *([c.c_void_p] * 4))(
                     handle, c.byref(born), *map(c.byref, times)) or born.value != process.born):
             raise OSError("进程或会话已变化")
@@ -168,10 +199,11 @@ def owned_image(process: Process) -> Path:
             raise OSError("安装位置不可信")
         return image
     finally:
-        close(handle)
+        if held is None:
+            close(handle)
 
 
-def version_info(path: Path) -> tuple[str, str, str]:
+def version_info(path: Path, fields=("OriginalFilename", "CompanyName", "ProductVersion")) -> tuple[str, ...]:
     v = dll("version")
     size = api(v, "GetFileVersionInfoSizeW", w.DWORD, w.LPCWSTR, c.c_void_p)(str(path), None)
     if not 0 < size < 2**20:
@@ -193,7 +225,7 @@ def version_info(path: Path) -> tuple[str, str, str]:
     def field(name):
         value, n = lookup(f"\\StringFileInfo\\{lang:04x}{code:04x}\\{name}")
         return c.wstring_at(value, n).strip("\x00 ")
-    return field("OriginalFilename"), field("CompanyName"), field("ProductVersion")
+    return tuple(field(key) for key in fields)
 
 
 def signed(path: Path) -> bool:

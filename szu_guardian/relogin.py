@@ -11,11 +11,13 @@ from . import windows_state as win
 from .advisory import Advisory
 from .direct_network import DirectNetworkError
 from .models import AppConfig, ZONE_OFFICE, ZONE_AUTO
+from .extra_round import ExtraRound
 from .network import ConnectionResult, PROBE_HOSTS
 from .paths import (Diagnosis, PORTAL, Quality, VETO_BUDGET, VETO_CONNECT, diagnose,
                     final_paths, recovery_seen, windows_proxy)
 from .remote_guard import Activity, RemoteGuard
 from .safety import ProtectionError
+from .storage import protect_secret, unprotect_secret
 from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin
 
 
@@ -71,6 +73,8 @@ class Context:
     deadline: float = 0
     ticket: str = ""
     prior_tag: str = ""
+    prior_time: int = 0
+    saved_time: str = ""
     manual: bool = False
 
 
@@ -87,6 +91,8 @@ class ProtectedFlow:
         self.active = None
         self.pending = None
         self.manual = False
+        self.manual_until = 0
+        self.extra = ExtraRound(self)
 
     def abandon(self):
         self.pending = None
@@ -182,7 +188,8 @@ class ProtectedFlow:
         if status is None and getattr(client, "_status_timeout", False) and self._allowed(client, cfg, ctx):
             raise RemoteHold("只读身份查询超时", timeout=True)
         ok = (status and status.local_offline(ctx.route.source_ip)) if offline else _same(status, ctx.previous, ctx.route)
-        if not ok or not self._allowed(client, cfg, ctx):
+        if (not ok or ctx.access_id and status.access_id and status.access_id != ctx.access_id
+                or not self._allowed(client, cfg, ctx)):
             raise ProtectionError("未确认本机已离线" if offline else "本机会话、设备或账号已变化")
         return status
 
@@ -256,7 +263,8 @@ class ProtectedFlow:
                 raise RemoteHold("身份查询后复测余量不足，保留现有会话", timeout=True)
         expected = ("hold" if ctx.manual else "offline") if offline else "ready"
         previous = self.book.load()
-        if (previous.campus != expected or not self.link(ctx.route, ctx.diagnosis.routing)
+        if (previous.campus != expected or not self.extra.permits_pair(client, cfg)
+                or not self.link(ctx.route, ctx.diagnosis.routing)
                 or not self._allowed(client, cfg, ctx)):
             raise ProtectionError("最后复核时网卡、身份或设置已变化")
         if not 0 <= self.state.clock() - start <= 3 or not 0 <= self.state.clock() - began <= 16:
@@ -265,8 +273,8 @@ class ProtectedFlow:
         # device status AFTER all of them, then take the last socket sample.
         if self.remote.confirm() is not Activity.IDLE:
             raise RemoteHold(self.remote.reason or "远程活动或状态不明，暂缓重登")
-        if client.cancelled() or not self.remote.immediate() or client.cancelled():
-            raise RemoteHold("远程状态变化或采样超时")
+        if client.cancelled():
+            raise RemoteHold("远程状态变化或已暂停")
         final_window = 4.0
         if not 0 <= self.state.clock() - start <= final_window or not 0 <= self.state.clock() - began <= 16:
             raise RemoteHold("最后复核超时", timeout=True)
@@ -284,7 +292,13 @@ class ProtectedFlow:
                 raise RemoteHold("复核耗时过长，暂时无法保证完成补登", timeout=True)
 
         def timely():
-            return (not client.cancelled() and 0 <= self.state.clock() - commit <= 0.25
+            # Take the final endpoint snapshot AFTER the durable intent.
+            # Only a veto inside this same first-byte callback can return
+            # an unused reservation. A crash keeps the conservative intent.
+            if (client.cancelled() or not self.remote.immediate()
+                    or not self.extra.after_pin(client, previous)):
+                return False
+            return (not client.cancelled() and 0 <= self.state.clock() - commit <= self.state.COMMIT_MARGIN
                     and self.state.clock() < ctx.deadline and self.remote.fresh_signals(0.75)
                     and 0 <= self.state.clock() - start <= final_window and 0 <= self.state.clock() - began <= 16)
         if offline:
@@ -293,14 +307,15 @@ class ProtectedFlow:
                 raise ProtectionError("本次配对登录已处理或已过期")
             # From this fsynced transition on, even a lost response or a
             # process crash is treated as a possible submission.
-            self.book.update(campus="login")
+            self.state.pin_submission(campus="login")
             if not timely():
                 # The first byte has not left this callback. Re-establish
                 # only this transaction, with the same absolute expiry.
                 self.book.update(campus=previous.campus, ticket=previous.ticket,
-                                 previous=previous.previous, binding=previous.binding,
+                                 previous=previous.previous, previous_time=previous.previous_time,
+                                 binding=previous.binding,
                                  restore_until=previous.restore_until, prepares=previous.prepares)
-                raise RemoteHold("写入安全记录期间状态变化，未提交登录", timeout=True)
+                raise RemoteHold("写入安全记录期间远控或网络状态变化，未提交登录", timeout=True)
             ctx.login_written = True
         else:
             if ctx.logout_written:
@@ -310,7 +325,7 @@ class ProtectedFlow:
             reservation = self.state.reserve_pair()
             if not timely():
                 self.state.cancel_unwritten(reservation)
-                raise RemoteHold("写入安全记录期间状态变化，未提交注销", timeout=True)
+                raise RemoteHold("写入安全记录期间远控或网络状态变化，未提交注销", timeout=True)
             ctx.logout_written = True
 
     def _client(self, client, cfg, ctx, *, offline):
@@ -348,6 +363,12 @@ class ProtectedFlow:
             # Challenge is read-only. The TLS write guard rechecks the
             # budget and persists the paired intent immediately before GET.
             gate.check_challenge(ctx.access_id)
+            # Prepare this before logout. A restart must compare ordering,
+            # not just inequality with the previous login time.
+            ctx.prior_time = confirmed.login_time
+            ctx.saved_time = protect_secret(str(ctx.prior_time))
+            if not ctx.saved_time or unprotect_secret(ctx.saved_time) != str(ctx.prior_time):
+                raise ProtectionError("无法保存恢复依据，未注销")
             if progress:
                 progress("仅注销本机唯一会话，随后独立核对离线状态")
             service = self._client(client, cfg, ctx, offline=False)
@@ -389,6 +410,8 @@ class ProtectedFlow:
                 return self._stop("注销后已换网，停止并请在本机核对登录", notes)
             status = self._fresh_status(client, cfg, notes)
             if status and status.local_offline(ctx.route.source_ip):
+                if status.access_id and status.access_id != ctx.access_id:
+                    return self._stop("离线状态与原认证入口不符，请手动核对", notes)
                 break
             if status and status.online and not _same(status, ctx.previous, ctx.route):
                 return self._stop("注销后会话已变化，保留新连接并停止", notes)
@@ -403,6 +426,7 @@ class ProtectedFlow:
         ctx.prior_tag = _tag(ctx.ticket, ctx.previous.login_time)
         ctx.deadline = self.state.clock() + self.state.RESTORE_WINDOW
         self.book.update(campus="offline", ticket=ctx.ticket, previous=ctx.prior_tag,
+                         previous_time=ctx.saved_time,
                          binding=_binding(ctx.ticket, cfg, ctx.route, ctx.diagnosis.routing, ctx.access_id),
                          restore_until=self.book.now() + self.state.RESTORE_WINDOW)
         self.pending = ctx
@@ -437,6 +461,7 @@ class ProtectedFlow:
                 self.pending = None
 
     def _paired(self, client, cfg, ctx, notes, progress):
+        confirmed = False
         for attempt in range(1 if ctx.manual else self.book.record.prepares, 2):
             if not self._allowed(client, cfg, ctx) or not ctx.manual and self.book.now() >= self.book.record.restore_until:
                 raise ProtectionError("已取消或网络改变，请在本机手动登录")
@@ -466,6 +491,7 @@ class ProtectedFlow:
                     raise RateLimited()
                 if not ctx.login_written:
                     raise ProtectionError("登录前置条件不满足")
+                confirmed = reply.success
                 notes.append("已提交一次配对登录，将独立核对会话及国内访问")
                 break
             except (LoginRefused, RateLimited, UnsafeLogin, DirectNetworkError):
@@ -485,6 +511,7 @@ class ProtectedFlow:
         self.book.update(campus="verify")
         if progress:
             progress("登录已发送，正在分别复测物理直连和应用路径")
+        samples = []
         for delay in (2, 4, 8):
             client.sleeper(delay)
             if not self._allowed(client, cfg, ctx):
@@ -494,18 +521,23 @@ class ProtectedFlow:
                 break
             verified = client.check_connection()
             report = self.paths(ctx.route)
+            samples.append((current, report))
             notes.append(report.label())
             if (verified.connected and report.good and report.routing == ctx.diagnosis.routing
                     and self._allowed(client, cfg, ctx) and self.link(ctx.route, report.routing)
                     and current and current.local_session(ctx.route.source_ip)
                     and _tag(ctx.ticket, current.login_time) != ctx.prior_tag
-                    and (not ctx.previous or current.login_time > ctx.previous.login_time)
+                    and ctx.prior_time and current.login_time > ctx.prior_time
+                    and (not current.access_id or current.access_id == ctx.access_id)
                     and _same(self._fresh_status(client, cfg, notes), current, ctx.route)):
                 self.book.update(campus="ready")
                 self.state.recovered()
                 return ConnectionResult(True, "已确认本机新会话，国内直连与应用均已恢复",
                                         verified.latency_ms, reconnected=True, login_attempted=True,
                                         notes=tuple(notes), check_uu=False)
+        extra = self.extra.offer(client, cfg, ctx, confirmed, samples, notes)
+        if extra:
+            return extra
         return self._stop("已尝试本机登录，尚未确认新会话和国内访问，请检查校园网或手动登录", notes)
 
     def _resume(self, client, cfg, status, notes, progress, *, manual=False):
@@ -513,7 +545,8 @@ class ProtectedFlow:
         old = self.pending
         if not record.ticket:
             return self._stop("上次没有保存可核对的离线事务，请到学校认证页面手动登录", notes)
-        remaining = 90 if manual else record.restore_until - self.book.now()
+        remaining = self.manual_until - self.state.clock() if manual else record.restore_until - self.book.now()
+        deadline = self.manual_until if manual else self.state.clock() + remaining
         if (remaining <= 0 or remaining > self.state.RESTORE_WINDOW or not manual and record.prepares >= 2
                 or old and (old.ticket != record.ticket or self.state.clock() >= old.deadline)):
             self.abandon()
@@ -552,10 +585,17 @@ class ProtectedFlow:
                 if manual:
                     return self._stop(report.label() + "。本次未登录，请按需手动确认", notes)
                 return self._waiting(report.label() + "，有响应时暂缓补登", notes)
+            prior_time = int(unprotect_secret(record.previous_time)) if record.previous_time else 0
+            if (record.previous_time and (prior_time <= 0 or _tag(record.ticket, prior_time) != record.previous)
+                    or status.access_id and status.access_id != access):
+                self.abandon()
+                return self._stop("原会话或认证入口无法核对，请手动登录", notes)
+            if manual and self.state.clock() >= deadline:
+                return self._stop("本次手动确认已超过 90 秒，请重新确认", notes)
             ctx = self.active = Context(replace(cfg), route, old.previous if old else None, report,
                                         access_id=access, logout_written=True, ticket=record.ticket, manual=manual,
-                                        deadline=min(old.deadline if old else float("inf"),
-                                                     self.state.clock() + remaining), prior_tag=record.previous)
+                                        deadline=min(old.deadline if old else float("inf"), deadline),
+                                        prior_tag=record.previous, prior_time=prior_time)
             self.pending = ctx
             return self._restore(client, cfg, ctx, notes, progress)
         except (OSError, ValueError, requests.RequestException):
@@ -607,6 +647,8 @@ class ProtectedFlow:
             return replace(partial, message=partial.message + "。上次操作仅只读复查，不再提交")
         self.advisory.reset()
         notes.append(paths.label())
+        if self.book.record.extra == "spent" and self.extra.last_hold:
+            return self._stop(self.extra.last_hold + "。保持只读复查", notes)
         return self._stop("上次请求结果待核对。认证仍在线，国内未完全恢复，仅只读复查。请在本机检查校园网", notes)
 
     @staticmethod

@@ -20,6 +20,8 @@ from .storage import atomic_save, unique_fields
 
 CAMPUS = {"ready", "logout", "offline", "login", "verify", "rejected", "hold"}
 COOLDOWN = 6 * 3600
+EXTRA_WINDOW = 1800
+EXTRA_STAGES = {"watch", "closing", "cleanup", "retry", "sent", "armed"}
 
 
 class ProtectionError(RuntimeError):
@@ -35,6 +37,8 @@ class Record:
     ticket: str = ""
     binding: str = ""
     previous: str = ""
+    # DPAPI-protected timestamp for a strict order check after restart.
+    previous_time: str = ""
     restore_until: float = 0
     prepares: int = 0
     refused: str = ""
@@ -43,6 +47,9 @@ class Record:
     logins: list[float] = field(default_factory=list)
     refreshes: list[float] = field(default_factory=list)
     all_refreshes: list[float] = field(default_factory=list)
+    # A stage records consumption, never authority to act after restart.
+    extra: str = ""
+    extra_until: float = 0
 
     def validate(self):
         if (type(self.serial) is not int or self.serial < 1 or type(self.failures) is not int
@@ -50,7 +57,18 @@ class Record:
                 or not isinstance(self.refused, str)
                 or not re.fullmatch(r"(?:legacy|[0-9a-f]{32})?", self.refused)):
             raise ValueError
+        if (self.extra not in EXTRA_STAGES | {"", "spent"}
+                or type(self.extra_until) not in (float, int) or not math.isfinite(self.extra_until)):
+            raise ValueError
+        if self.extra in EXTRA_STAGES:
+            if (not 0 < self.extra_until <= min(self.campus_until, self.stamp + EXTRA_WINDOW + 1)
+                    or self.campus != ("ready" if self.extra in ("retry", "armed") else "verify")):
+                raise ValueError
+        elif self.extra_until or self.extra and not self.campus_until:
+            raise ValueError
         if type(self.prepares) is not int or not 0 <= self.prepares <= 2:
+            raise ValueError
+        if not isinstance(self.previous_time, str) or len(self.previous_time) > 4096:
             raise ValueError
         if self.campus == "offline" or self.campus == "hold" and self.ticket:
             if (not re.fullmatch("[0-9a-f]{32}", self.ticket)
@@ -58,7 +76,7 @@ class Record:
                     or not re.fullmatch("[0-9a-f]{64}", self.previous)
                     or not 0 < self.restore_until <= min(self.campus_until, self.stamp + 300.001)):
                 raise ValueError
-        elif self.ticket or self.binding or self.previous or self.restore_until or self.prepares:
+        elif self.ticket or self.binding or self.previous or self.previous_time or self.restore_until or self.prepares:
             raise ValueError
         for value in (self.stamp, self.campus_until, self.next_login, self.restore_until):
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
@@ -82,7 +100,14 @@ def default_journal() -> Path:
 
 
 def _encode(record: Record) -> bytes:
-    payload = json.dumps(asdict(record), sort_keys=True, separators=(",", ":"), allow_nan=False)
+    fields = asdict(record)
+    if not record.previous_time:
+        fields.pop("previous_time")
+    if not record.extra and not record.extra_until:
+        # Older records keep their original canonical bytes and checksum.
+        fields.pop("extra")
+        fields.pop("extra_until")
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return json.dumps({"format": 1, "state": payload,
                        "checksum": hashlib.sha256(payload.encode("ascii")).hexdigest()},
                       separators=(",", ":")).encode("ascii")
@@ -153,6 +178,10 @@ class Journal:
         except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
             raise ProtectionError("保护记录缺失、损坏或不可写，已暂停自动操作，请检查本机存储") from exc
 
+    @property
+    def cancellation_pending(self) -> bool:
+        return self._cancel_offline
+
     def load(self, *, cancel_offline=False) -> Record:
         # Mark the intent before the first fallible read. Every subsequent
         # load must finish cancelling this ticket or confirm that no such
@@ -172,7 +201,7 @@ class Journal:
             if self._cancel_offline and (old.campus != "offline" or changes != {"campus": "hold"}):
                 raise ProtectionError("补登取消尚未保存，暂停操作")
             if "campus" in changes and changes["campus"] not in ("offline", "hold"):
-                changes.update(ticket="", binding="", previous="", restore_until=0, prepares=0)
+                changes.update(ticket="", binding="", previous="", previous_time="", restore_until=0, prepares=0)
             new = replace(old, serial=old.serial + 1, stamp=self.now(), **changes)
             new.validate()
             raw = _encode(new)

@@ -157,7 +157,7 @@ class ConfigStore:
             defaults = AppConfig()
             flags = {}
             for field in ("autostart", "start_on_launch", "direct_mode",
-                          "restart_uu_remote", "relogin"):
+                          "restart_uu_remote", "relogin", "exit_flclash"):
                 flags[field] = payload.get(field, getattr(defaults, field))
                 if type(flags[field]) is not bool:
                     raise ValueError

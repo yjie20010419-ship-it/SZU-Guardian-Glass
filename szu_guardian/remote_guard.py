@@ -10,6 +10,7 @@ import os
 import subprocess
 import time
 from dataclasses import dataclass
+from contextvars import ContextVar
 from enum import Enum
 from functools import lru_cache
 
@@ -222,12 +223,20 @@ def classify(processes, rows, rdp: bool, *, frontend_exited=False) -> Sample:
     return Sample(Activity.IDLE, (identities, tuple(sorted(server_ports))), server.transferred, client, server)
 
 
+# During an opt-in exit transaction, the same OS snapshot must also
+# veto ownership conflicts. No raw process or socket table is retained.
+inspection = ContextVar("guardian_snapshot_check", default=None)
+
+
 def system_sample() -> Sample:
+    observer = inspection.get()
     first = win.processes()
     rdp = win.remote_desktop()
     code, raw = uu._run([uu._system_tool("netstat.exe"), "-ano"], timeout=1)
     rows = uu._socket_rows(raw) if code == 0 else None
     second = win.processes()
+    if observer:
+        observer(first, second, rows)
     def significant(snapshot):
         return {p.identity for p in snapshot.values()
                 if p.name in UU | REMOTE_TOOLS | FORWARDERS or p.name.startswith("orca")}
@@ -267,6 +276,9 @@ class RemoteGuard:
         try:
             sample = self.reader()
         except Exception:
+            observer = inspection.get()
+            if observer:
+                observer(None, None, None)
             sample = Sample(Activity.UNKNOWN)
         self.reason = sample.reason
         previous, elapsed = self.last, now - self.stamp

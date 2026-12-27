@@ -16,7 +16,7 @@ UuRestarter = Callable[[Callable[[str], None]], RestartResult]
 
 def _connection_settings(config: AppConfig) -> tuple[object, ...]:
     return (config.username, config.password, config.zone, config.direct_mode,
-            config.relogin, config.credential_revision)
+            config.relogin, config.exit_flclash, config.credential_revision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +75,7 @@ class MonitorController:
         self.flow = None
         self.generation = 0
         self._inhibit = threading.Event()
+        self._cancel_warning = False
         self._manual = None
         if journal is not None:
             if not saved:
@@ -223,6 +224,28 @@ class MonitorController:
     def _emit(self, event: MonitorEvent) -> None:
         self.event_callback(event)
 
+    def _report_cancel(self, warning=""):
+        pending = bool(warning)
+        if pending != self._cancel_warning:
+            self._cancel_warning = pending
+            self._emit(MonitorEvent("note", warning or "已核对保存记录，原自动补登已取消",
+                                    "warning" if pending else "info",
+                                    app_state="cancel_pending" if pending else "cancel_saved"))
+
+    def retry_cancellation(self):
+        """Retry only the unsaved cancellation, without restarting monitoring."""
+        if (not self.flow or self.running or not self._cancel_warning
+                or not self.recovery.lock.acquire(blocking=False)):
+            return False
+        try:
+            self.flow.abandon()
+            self._report_cancel()
+            return True
+        except (OSError, ProtectionError):
+            return False
+        finally:
+            self.recovery.lock.release()
+
     def _run_loop(self, config: AppConfig) -> None:
         client = self._client()
         self._emit(MonitorEvent("checking", "正在检测网络状态…"))
@@ -240,7 +263,7 @@ class MonitorController:
                     try:
                         self.flow.abandon()
                     except ProtectionError:
-                        self._emit(MonitorEvent("note", "取消补登未保存，恢复读写后会先取消，期间不自动补登"))
+                        self._report_cancel("取消补登未保存，恢复读写后会先取消，期间不自动补登")
                     uu_restart_owed = False
                 client = self._client()
             pending = self._take_pending_config()
@@ -249,6 +272,7 @@ class MonitorController:
                     self.recovery.reset_evidence()
                     if self.flow:
                         self.flow.invalidate()
+                        self.flow.extra.cancel()
                     uu_restart_owed = False
                     client = self._client()
                 if not pending.restart_uu_remote:
@@ -257,7 +281,8 @@ class MonitorController:
             with self._lock:
                 request, self._manual = self._manual, None
             if self.flow:
-                self.flow.manual = request is not None and request >= self.recovery.clock()
+                self.flow.manual = request is not None and request > self.recovery.clock()
+                self.flow.manual_until = request if self.flow.manual else 0
             if request is not None and request >= self.recovery.clock():
                 self._emit(MonitorEvent("note", "手动请求已进入本轮安全复核"))
             generation = self.generation
@@ -270,6 +295,8 @@ class MonitorController:
                         MonitorEvent("reconnecting", message, "warning")
                     ),
                 )
+                if self._cancel_warning and not self.recovery.journal.cancellation_pending:
+                    self._report_cancel()
                 if self.flow and generation != self.generation:
                     self.flow.invalidate()
                     uu_restart_owed = False
@@ -371,9 +398,11 @@ class MonitorController:
                 self._emit(MonitorEvent("checking", "正在检测网络状态…"))
         if self.flow and self._stop_event.is_set():
             try:
+                self.flow.extra.cancel()
                 self.flow.abandon()
+                self._report_cancel()
             except (OSError, ProtectionError):
-                self._emit(MonitorEvent("note", "取消补登未保存，请保持暂停，重启前核对存储和校园登录"))
+                self._report_cancel("取消补登未保存，请保持暂停，重启前核对存储和校园登录")
         self._emit(MonitorEvent("stopped", "监控已停止"))
 
     def _restart_uu_remote(

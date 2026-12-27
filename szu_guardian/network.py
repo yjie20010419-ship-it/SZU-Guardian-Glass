@@ -338,7 +338,13 @@ class NetworkClient:
             and (self._refresh_since is None or 0 <= self.recovery.clock() - self._refresh_since <= 45)
         )
 
-    def _mark_submitted(self) -> None:
+    def _mark_submitted(self, after_pin=None) -> None:
+        if self.recovery.journal:
+            started = self.recovery.clock()
+            self.recovery.pin_submission()
+            if (not self._can_submit() or after_pin and not after_pin() or self.cancelled()
+                    or not 0 <= self.recovery.clock() - started <= self.recovery.COMMIT_MARGIN):
+                raise UnsafeLogin("提交准备过期或已取消")
         self._submitted = True
 
     def _teaching_srun_client(self, config: AppConfig) -> SrunClient:
@@ -351,7 +357,10 @@ class NetworkClient:
             base_url="https://net.szu.edu.cn",
             expected_ip=self.direct_route.source_ip if self.direct_route else None,
             can_submit=self._can_submit,
-            on_submit=self._mark_submitted,
+            # Production accounting must happen after DNS/TCP/TLS setup,
+            # at the same verified GET boundary as a paired transaction.
+            before_write=self._mark_submitted if self.recovery.journal else None,
+            on_submit=None if self.recovery.journal else self._mark_submitted,
         )
 
     def _teaching_status(
@@ -362,6 +371,12 @@ class NetworkClient:
         self._status_timeout = False
         try:
             status = self._teaching_srun_client(config).status()
+        except RateLimited:
+            self.recovery.defer_auth()
+            notes.append("认证状态查询受限，保留冷却")
+            if self.protection:
+                raise
+            return None
         except requests.Timeout:
             self._status_timeout = True
             notes.append("查询认证状态超时，未确认会话")
@@ -386,18 +401,19 @@ class NetworkClient:
         return status.online if status else None
 
     def _login_dormitory(self, config: AppConfig) -> str:
+        if self.recovery.extra_permitted:
+            raise ProtectionError("禁止跨区追加登录")
         if not self._can_submit():
             raise UnsafeLogin("无法确认本机网卡，已取消认证")
-        self._mark_submitted()
-        response = self.portal_session.get(
-            DORMITORY_LOGIN_URL,
-            params={
-                "user_account": config.username,
-                "user_password": config.password,
-            },
-            timeout=(4, 10),
-            allow_redirects=False,
-        )
+        params = {"user_account": config.username, "user_password": config.password}
+        if self.recovery.journal:
+            from .direct_network import eportal_get
+            response = eportal_get(self.portal_session, DORMITORY_LOGIN_URL, params,
+                                   self.direct_route.source_ip, self._mark_submitted)
+        else:
+            self._mark_submitted()
+            response = self.portal_session.get(DORMITORY_LOGIN_URL, params=params, timeout=(4, 10),
+                                               allow_redirects=False)
         if response.status_code in (401, 403):
             raise LoginRefused("宿舍区认证被拒绝")
         if 300 <= response.status_code < 400:
@@ -415,7 +431,20 @@ class NetworkClient:
         raise ConnectionError("宿舍区认证未确认")
 
     def _login_teaching(self, config: AppConfig) -> str:
-        result = self._teaching_srun_client(config).login()
+        if self.protection and self.recovery.journal.record.extra == "sent":
+            extra = self.protection.extra
+            if not self.recovery.extra_permitted or not extra.incident:
+                raise ProtectionError("未确认追加登录条件")
+            # The guard performs its own status reads. Keep them separate
+            # from the verified, single-use socket about to send the login.
+            with self.direct_route.session() as session:
+                service = SrunClient(config.username, config.password, session=session,
+                    expected_ip=self.direct_route.source_ip, required_ac=extra.incident.access,
+                    can_submit=self._can_submit,
+                    before_write=lambda: extra.before_ordinary(self, self._settings, self._extra_refresh))
+                result = service.login()
+        else:
+            result = self._teaching_srun_client(config).login()
         self._duplicate_code = result.duplicate_code
         self._accepted = result.success
         if result.limited:
@@ -425,6 +454,7 @@ class NetworkClient:
         if result.already_online:
             return "认证服务返回已在线"
         if not result.success:
+            self.recovery.defer_auth()
             raise ConnectionError("教学 / 办公区认证未确认")
         return "教学 / 办公区认证服务已接受登录"
 
@@ -438,6 +468,12 @@ class NetworkClient:
             zone_name = "宿舍区" if zone == ZONE_DORMITORY else "教学 / 办公区"
             progress_callback(f"正在使用{zone_name}认证…")
 
+        if (self.recovery.extra_permitted or self.recovery.journal
+                and self.recovery.journal.record and self.recovery.journal.record.extra == "sent"):
+            if (zone != ZONE_OFFICE or not self.protection or not self.recovery.extra_permitted
+                    or self.recovery.journal.record.extra != "sent"):
+                raise ProtectionError("追加登录未核实原教学区入口")
+            return self._login_teaching(config)
         if zone == ZONE_DORMITORY:
             return self._login_dormitory(config)
         if zone in (ZONE_OFFICE, ZONE_AUTO):
@@ -453,13 +489,38 @@ class NetworkClient:
         if not state.lock.acquire(blocking=False):
             return ConnectionResult(False, "检测已在进行，本轮不重复认证")
         try:
+            state.extra_permitted = False
             if state.journal:
                 config.validate()
                 self._settings = replace(config)
-            state.configure(config.username, config.password, config.zone, config.direct_mode,
-                            config.credential_revision, config.relogin)
-            self._configure_direct(config.direct_mode)
-            result = self._check(config, progress_callback)
+            try:
+                state.configure(config.username, config.password, config.zone, config.direct_mode,
+                                config.credential_revision, config.relogin)
+                self._configure_direct(config.direct_mode)
+            except Exception:
+                # Even a transient missing physical route or unreadable
+                # journal invalidates this in-process one-time authority.
+                if self.protection and self.protection.extra.incident:
+                    self.protection.extra.cancel()
+                raise
+            if self.protection and self.protection.extra.incident:
+                from .remote_guard import inspection
+                extra = self.protection.extra
+                watch = inspection.set(extra.observe_system)
+                try:
+                    result = self._check(config, progress_callback)
+                    if extra.incident and extra.incident.revoked:
+                        return extra._finish(extra.incident.revoked, list(result.notes))
+                    if state.extra_permitted:
+                        extra.conclude_poll(result)
+                except (OSError, ValueError, ProtectionError, requests.RequestException):
+                    if extra.incident and extra.book.record.extra in ("watch", "closing", "cleanup", "retry", "armed", "sent"):
+                        return extra._finish(extra.incident.revoked or "未核实当前网络或代理状态", [])
+                    raise
+                finally:
+                    inspection.reset(watch)
+            else:
+                result = self._check(config, progress_callback)
             if result.connected and self.direct_route and not self.direct_route.current():
                 state.reset_evidence()
                 return ConnectionResult(
@@ -467,6 +528,8 @@ class NetworkClient:
                     check_uu=False, notes=result.notes,
                 )
             return result
+        except RateLimited:
+            return ConnectionResult(False, "认证状态查询受限，等待冷却后重评", check_uu=False)
         except ProtectionError as exc:
             state.reset_evidence()
             return ConnectionResult(False, str(exc), check_uu=False)
@@ -478,12 +541,17 @@ class NetworkClient:
             raise
         finally:
             self._refresh_since = self._settings = None
+            state.extra_permitted = False
             state.lock.release()
 
     def _check(self, config: AppConfig, progress: ProgressCallback | None) -> ConnectionResult:
         notes: list[str] = []
         teaching = config.zone in (ZONE_OFFICE, ZONE_AUTO)
         status = self._teaching_status(config, notes) if teaching else None
+        if self.protection and self.recovery.journal.record.extra:
+            decision = self.protection.extra.check(self, config, status, notes)
+            if decision is not None:
+                return decision
         if self.protection and teaching and self.recovery.journal.record.campus != "ready":
             return self.protection.reconcile(self, config, status, notes, progress)
         expired = status is not None and status.online is False
@@ -491,21 +559,34 @@ class NetworkClient:
         if expired:
             if self.protection:
                 self.protection.invalidate()
-            # Keep the original fast path. A few outside sites can remain
-            # available even after SRun explicitly reports not_online_error.
+            # Original fast path except after a spent extra round, where
+            # a stale offline report can outlive domestic recovery.
             self._last_device_summary = None
             self.recovery.reset_evidence()
             if progress:
                 progress("检测到校园网认证已失效（not_online_error），正在核实网络…")
-            if config.zone == ZONE_AUTO:
+            if self.recovery.extra_permitted:
+                # This is a continuation of the original verified SRun
+                # session. An ePortal redirect must not change this path.
+                current = self.check_connection()
+                if current.dormitory_portal or not current.all_unreachable or current.connected:
+                    return self.protection.extra._finish("接入区域、入口或直连状态有变化，取消追加登录", notes)
+                config = replace(config, zone=ZONE_OFFICE)
+            elif config.zone == ZONE_AUTO:
                 # A specific dormitory portal is evidence. An SRun
                 # rejection, certificate failure or timeout is not.
                 current = self.check_connection()
                 if current.dormitory_portal and not current.connected:
                     config = replace(config, zone=ZONE_DORMITORY)
                     expired = False
+            if expired and self.protection and self.recovery.journal.record.extra == "spent":
+                decision = self.protection.extra.expired_after_release(self, config, status, notes)
+                if decision is not None:
+                    return decision
         else:
             current = self.check_connection()
+            if self.protection and self.recovery.extra_permitted and current.dormitory_portal:
+                return self.protection.extra._finish("发现其他区域认证入口，停止追加恢复", notes)
             if self.protection and teaching:
                 decision = self.protection.assess(self, config, status, current, notes, progress)
                 if decision is not None:
@@ -637,6 +718,17 @@ class NetworkClient:
         self, config: AppConfig, notes: list[str],
         progress: ProgressCallback | None, *, refresh: bool,
     ) -> ConnectionResult:
+        if self.protection and self.recovery.extra_permitted:
+            self._extra_refresh = refresh
+            result = None
+            try:
+                result = self._send_attempt(config, notes, progress, refresh=refresh)
+                return replace(result, check_uu=False)
+            finally:
+                self.protection.extra.after_attempt(self, self._settings, refresh, result)
+        return self._send_attempt(config, notes, progress, refresh=refresh)
+
+    def _send_attempt(self, config, notes, progress, *, refresh):
         state = self.recovery
         blocked = state.blocked(refresh)
         if blocked or not self._can_submit():
@@ -646,6 +738,12 @@ class NetworkClient:
                 False, f"直连外网不可用或认证已失效；{blocked or '已暂停或网卡变化，取消认证'}",
                 notes=tuple(notes),
             )
+        if state.extra_permitted:
+            from .remote_guard import Activity
+            if (not self.protection or self.protection.remote.confirm() is not Activity.IDLE
+                    or not self._can_submit()):
+                return ConnectionResult(False, "远控状态未确认，暂缓追加登录",
+                                        notes=tuple(notes), check_uu=False)
         state.reserve(refresh)
         self._submitted = False
         self._duplicate_code = self._accepted = False
@@ -656,7 +754,7 @@ class NetworkClient:
             if teaching and self.protection:
                 notes.append("已提交登录请求并收到答复" if self._submitted else "登录准备阶段返回，未提交登录请求")
         except RateLimited:
-            state.reset_evidence()
+            state.defer_auth()
             return ConnectionResult(False, "认证服务限流，已停止本轮操作并保留冷却",
                                     notes=tuple(notes), check_uu=False)
         except LoginRefused:

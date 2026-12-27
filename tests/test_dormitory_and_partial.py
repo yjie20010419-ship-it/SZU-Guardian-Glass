@@ -4,6 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from types import SimpleNamespace
 
 import requests
 
@@ -32,6 +33,14 @@ class DormitoryAndPartialTests(unittest.TestCase):
                         self.assertFalse(session.trust_env)
                         self.assertEqual(parse_qs(url.query), {"user_account": [lab.user],
                                                               "user_password": [lab.config.password]})
+                        adapter = session.get_adapter(request.url)
+                        cls = adapter.poolmanager.pool_classes_by_scheme["http"].ConnectionCls
+                        conn = cls(url.hostname, port=url.port)
+                        conn.sock = SimpleNamespace(getsockname=lambda: (lab.source, 60000),
+                                                    getpeername=lambda: (url.hostname, url.port))
+                        lab.clock.sleep(1.65)
+                        conn.send(("GET " + request.path_url + " HTTP/1.1\r\n\r\n").encode("ascii"))
+                        self.assertAlmostEqual(lab.state.journal.load().logins[-1], lab.wall())
                         lab.record("eportal")
                         reply = requests.Response()
                         reply.status_code = 403 if situation == "rejected" else 200

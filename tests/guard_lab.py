@@ -18,7 +18,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import requests
-from urllib3.connection import HTTPSConnection
+from urllib3.connection import HTTPConnection, HTTPSConnection
 
 from scenarios import Clock
 from szu_guardian import direct_network as net, network, paths, remote_guard, flclash, relogin, windows_state as win
@@ -150,6 +150,8 @@ class Lab:
         self.auth_error = self.challenge_error = self.ac_error = None
         self.pre_status = self.before_wire = self.on_logout = self.after_login = self.before_vote = None
         self.gate = 0
+        self.before_ordinary = None
+        self.after_ordinary = None
         self.challenge_calls = 0
         self.after_logout_preparations = 0
         self.uu, self.rows = idle_uu()
@@ -248,6 +250,7 @@ class Lab:
         use(flclash, "proxy_identity", side_effect=lambda port, tun: self.proxy_generation if port or tun else ())
         use(requests.Session, "send", autospec=True, side_effect=self.send)
         use(HTTPSConnection, "send", return_value=None)
+        use(HTTPConnection, "send", return_value=None)
 
     def inventory(self):
         if not self.readable:
@@ -491,10 +494,15 @@ class Lab:
         assert url.path == "/cgi-bin/srun_portal" and q["username"] == self.user and q["ip"] == self.source
         assert not {"unbind", "force", "kick"} & q.keys()
         guarded = net._pending_write.get()
+        ordinary = q["action"] == "login" and self.state.journal.record.campus == "ready"
         if guarded:
-            self.gate += 1
-            if self.before_wire:
-                self.before_wire(q["action"])
+            if ordinary:
+                if self.before_ordinary:
+                    self.before_ordinary()
+            else:
+                self.gate += 1
+                if self.before_wire:
+                    self.before_wire(q["action"])
             assert request.headers["Connection"] == "close"
             cls = adapter.poolmanager.pool_classes_by_scheme["https"].ConnectionCls
             conn = cls(paths.PORTAL, port=443)
@@ -518,13 +526,18 @@ class Lab:
                 raise requests.ReadTimeout("fixture-private")
             return response({"error": "ok"})
         assert q["action"] == "login" and q["password"].startswith("{MD5}")
-        if not guarded:
+        assert guarded and guarded.used
+        if ordinary or self.state.journal.record.extra == "sent":
+            if not ordinary:
+                assert self.state.journal.load().extra == "sent"
             self.record("refresh" if self.online else "ordinary")
             self.clock.sleep(self.portal_delay)
             if not self.online:
                 self.online = True
                 self.direct = self.app = "ok"
                 self.login_time += 1
+            if self.after_ordinary:
+                self.after_ordinary()
             return response(self.ordinary)
         assert self.state.journal.load().campus == "login" and not self.online
         self.record("login")

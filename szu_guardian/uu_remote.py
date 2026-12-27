@@ -788,9 +788,20 @@ def _uu_processes() -> dict[str, set[int]] | None:
 
 def _endpoint(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     host, port = value.rsplit(":", 1)
-    if not port.isdigit() or not 0 <= int(port) <= 65535:
+    if not port.isascii() or not port.isdigit() or len(port) > 5 or not 0 <= int(port) <= 65535:
         raise ValueError("invalid port")
-    return ipaddress.ip_address(host.strip("[]"))
+    if host.startswith("[") and host.endswith("]"):
+        return ipaddress.IPv6Address(host[1:-1])
+    return ipaddress.IPv4Address(host)
+
+
+# netstat -ano prints Windows TCP state tokens even on Chinese Windows.
+# A truncated state can otherwise make a real wildcard listener disappear.
+_TCP_STATES = frozenset({
+    "CLOSED", "LISTENING", "SYN_SENT", "SYN_RECEIVED", "SYN_RCVD", "ESTABLISHED",
+    "FIN_WAIT1", "FIN_WAIT2", "FIN_WAIT_1", "FIN_WAIT_2", "CLOSE_WAIT", "CLOSING",
+    "LAST_ACK", "TIME_WAIT", "DELETE_TCB", "BOUND",
+})
 
 
 def _socket_rows(output: str) -> list[list[str]] | None:
@@ -811,8 +822,17 @@ def _socket_rows(output: str) -> list[list[str]] | None:
         try:
             if int(fields[-1]) > 0xFFFFFFFF:
                 return None
-            _endpoint(fields[1])
-            if tcp or fields[2] != "*:*":
+            local = _endpoint(fields[1])
+            if tcp:
+                peer = _endpoint(fields[2])
+                if fields[3] not in _TCP_STATES or peer.version != local.version:
+                    return None
+                if fields[3] == "LISTENING" and (
+                    not peer.is_unspecified or int(fields[2].rsplit(":", 1)[1])
+                    or not int(fields[1].rsplit(":", 1)[1]) or not int(fields[-1])
+                ):
+                    return None
+            elif fields[2] != "*:*":
                 _endpoint(fields[2])
         except ValueError:
             return None

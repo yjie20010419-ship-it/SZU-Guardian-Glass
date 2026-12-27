@@ -44,8 +44,12 @@ class LastSampleTests(unittest.TestCase):
             ("0.0.0.0", "10.42.0.11:61001", "1.1.1.1:443", "CLOSED", 0, False),
         ):
             with self.subTest(bind=bind, local=local, state=state, owner=owner):
-                other = f"TCP {bind}:61001 0.0.0.0:0 LISTENING 913\nTCP {local} {peer} {state} {owner}"
-                sample = rg.classify(lab.uu, lab.rows + uu._socket_rows(other), False)
+                wildcard = "[::]:0" if bind == "[::]" else "0.0.0.0:0"
+                # Exercise the classifier separately from table integrity.
+                # The Windows parser rejects a listener with no owner.
+                rows = [["TCP", bind + ":61001", wildcard, "LISTENING", "913"],
+                        ["TCP", local, peer, state, str(owner)]]
+                sample = rg.classify(lab.uu, lab.rows + rows, False)
                 self.assertEqual(sample.state is rg.Activity.IDLE, not veto)
 
     def test_final_endpoint_known_and_unknown_orphan_owners_veto_actual_logout(self):

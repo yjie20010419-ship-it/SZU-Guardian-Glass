@@ -149,6 +149,79 @@ class ProtectedControls(unittest.TestCase):
             app._apply_event(MonitorEvent("stopped", "已暂停"))
             self.assertFalse(app._app_alert)
 
+    def test_public_source_notices_are_available_from_the_settings_button(self):
+        from szu_guardian.notices import DOCUMENTS, NoticeDialog
+        received = []
+
+        def visit(viewer):
+            self.assertTrue(viewer.view.isReadOnly())
+            for index, (_, file) in enumerate(DOCUMENTS):
+                viewer.choose.setCurrentIndex(index)
+                value = viewer.view.toPlainText()
+                self.assertNotIn("未能读取许可文件", value)
+                self.assertGreater(len(value), 200, file)
+                received.append(value)
+            return 0
+
+        with patch.object(NoticeDialog, "exec", visit):
+            self.app.notices_button.click()
+        self.assertEqual(len(received), len(DOCUMENTS))
+        self.assertIn("2021 Vidar-Team", received[2])
+        self.assertIn("2026 SZU Network Guardian contributors", received[1])
+        self.assertIn("Apache License", received[3])
+        self.assertIn("E99p1ant", received[0])
+
+    def test_exit_switch_is_opt_in_and_does_not_override_relogin(self):
+        app = self.app
+        self.assertFalse(app.exit_flclash.isChecked())
+        self.assertFalse(app.config.exit_flclash)
+        app.exit_flclash.setChecked(True)
+        self.assertTrue(self.store.load().exit_flclash)
+        self.assertTrue(self.store.load().relogin)
+        app.username.setText("fiction-only-owner")
+        app.password.setText("fiction-only-secret")
+        self.assertTrue(app._save_settings(quiet=True))
+        with patch.object(MonitorController, "running", new_callable=PropertyMock, return_value=True):
+            for selected in (False, True, False):
+                app.exit_flclash.setChecked(selected)
+                self.assertTrue(app.monitor.actions_cancelled())
+                accepted = app.monitor._take_pending_config()
+                self.assertIs(accepted.exit_flclash, selected)
+                self.assertIs(self.store.load().exit_flclash, selected)
+                self.assertTrue(accepted.relogin)
+                self.assertTrue(self.store.unchanged(accepted))
+
+    def test_unsaved_pause_is_visible_once_and_retry_clears_the_warning(self):
+        from test_cold_cancel import ColdCancelTests
+        lab, _ = ColdCancelTests.pending(self)
+        app = self.app
+        app.monitor = lab.controller
+        ColdCancelTests.interrupt(self, lab, "stop", "read", persistent=True)
+        event = next(e for e in lab.events if getattr(e, "app_state", "") == "cancel_pending")
+        app.monitor.event_callback = app.events.put
+        with patch.object(app, "preview", False), patch.object(app, "tray", Mock()) as tray:
+            for _ in range(2):
+                app._apply_event(event)
+                app._apply_event(MonitorEvent("stopped", "监控已停止"))
+            self.assertIn("未保存", app.status_badge.text())
+            self.assertIn("重启", app.guard_status.text())
+            self.assertIn("重启", tray.setToolTip.call_args.args[0])
+            self.assertFalse(app.cancel_button.isHidden())
+            self.assertTrue(app.cancel_button.isEnabled())
+            with patch.object(lab.state.journal, "_read", side_effect=OSError("secret")):
+                app.cancel_button.click()
+                self.assertNotIn("secret", app.guard_status.text())
+                self.assertIn("未保存", app.status_badge.text())
+            tray.showMessage.assert_called_once()
+            app.cancel_button.click()
+            self.assertTrue(app.cancel_button.isHidden())
+            self.assertIn("已暂停", app.status_badge.text())
+            self.assertNotIn("未保存", tray.setToolTip.call_args.args[0])
+            self.assertNotIn("未保存", app.guard_status.text())
+            self.assertEqual(lab.state.journal.load().campus, "hold")
+            self.assertEqual(lab.actions, ["refresh", "logout"])
+            tray.showMessage.assert_called_once()
+
     def test_uu_manual_confirmation_must_be_fresh_and_still_paused(self):
         app = self.app
         with (patch.object(app, "preview", False),

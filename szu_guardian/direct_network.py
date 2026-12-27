@@ -400,11 +400,15 @@ class WireGate:
     peer: str
     check_now: Callable[[], None]
     used: bool = False
+    dormitory: bool = False
 
     def check(self, host, sock, data):
-        if (self.used or host != "net.szu.edu.cn" or not isinstance(data, bytes)
-                or not data.startswith(b"GET /cgi-bin/srun_portal?")
-                or sock.getsockname()[0] != self.source or sock.getpeername()[:2] != (self.peer, 443)):
+        expected_host = "172.30.255.42" if self.dormitory else "net.szu.edu.cn"
+        expected_port = 801 if self.dormitory else 443
+        prefix = b"GET /eportal/portal/login/?" if self.dormitory else b"GET /cgi-bin/srun_portal?"
+        if (self.used or host != expected_host or not isinstance(data, bytes)
+                or not data.startswith(prefix)
+                or sock.getsockname()[0] != self.source or sock.getpeername()[:2] != (self.peer, expected_port)):
             raise DirectNetworkError("认证连接身份或发送次数异常")
         self.used = True
         # The last read-only check uses a separate verified portal socket.
@@ -442,6 +446,27 @@ def guarded_get(session, base, path, params, expected_ip, before_write):
         }, allow_redirects=False, timeout=(3, 6))
         if not gate.used:
             raise DirectNetworkError("未确认直连发送条件")
+        return result
+    finally:
+        _pending_write.reset(token)
+
+
+def eportal_get(session, url, params, source, before_write):
+    """Keep the original HTTP endpoint, charge it at the actual send boundary."""
+    if (url != "http://172.30.255.42:801/eportal/portal/login/" or _pending_write.get()
+            or not source or session.trust_env or session.proxies or session.auth):
+        raise DirectNetworkError("宿舍区认证条件变化")
+    adapter = session.get_adapter(url)
+    if (not isinstance(adapter, SourceAddressAdapter) or not adapter.if_index
+            or adapter.source_ip != source or not adapter.resolver or adapter.max_retries.total != 0):
+        raise DirectNetworkError("宿舍区认证连接未绑定物理网卡")
+    gate = WireGate(source, "172.30.255.42", before_write, dormitory=True)
+    token = _pending_write.set(gate)
+    try:
+        result = session.get(url, params=params, timeout=(4, 10), allow_redirects=False,
+                             headers={"Connection": "close", "Cache-Control": "no-store"})
+        if not gate.used:
+            raise DirectNetworkError("未确认宿舍区登录提交条件")
         return result
     finally:
         _pending_write.reset(token)

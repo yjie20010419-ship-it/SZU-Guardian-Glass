@@ -25,6 +25,7 @@ class Recovery:
     GLOBAL_REFRESH_LIMIT = 6
     LOGIN_LIMIT = 4
     LOGIN_WINDOW = 3600
+    COMMIT_MARGIN = 0.25  # journal fsync and final local checks before release
 
     # Activated only for the journalled, source-bound teaching path.
     # One real failed refresh, three follow-up probes, and a new
@@ -38,6 +39,9 @@ class Recovery:
     def __init__(self, clock: Callable[[], float] = time.monotonic, journal: Journal | None = None):
         self.journal = journal
         self.fast = False
+        # Set for one check only, after live validation of a bounded
+        # post-FlClash round. A disk stage alone can never grant it.
+        self.extra_permitted = False
         self._loaded = False
         self._revision = "legacy"
         self._pair_next = 0.0
@@ -90,6 +94,8 @@ class Recovery:
         self.reset_evidence()
         if self.journal:
             changes = {"refused": self._revision}
+            if self.journal.record.extra:
+                changes.update(extra="spent", extra_until=0)
             if self.journal.record.campus != "ready":
                 changes["campus"] = "rejected"
             self.journal.update(**changes)
@@ -134,6 +140,8 @@ class Recovery:
         if (self.journal and self.journal.record and self.journal.record.campus == "offline"
                 and self.journal.record.restore_until > self.journal.record.stamp):
             return min(normal, 30)  # re-evaluate holds, never send another logout
+        if self.journal and self.journal.record and self.journal.record.extra in ("watch", "closing", "cleanup"):
+            return min(normal, 20)
         if self.fast and self.count:
             now = self.clock()
             if self.duplicates:
@@ -168,12 +176,18 @@ class Recovery:
                 return min(normal, max(1.0, remaining))
         return normal
 
+    @property
+    def login_window(self):
+        # A charge placed just before fsync must not expire inside the
+        # one-hour window measured from the actual submission.
+        return self.LOGIN_WINDOW + (self.COMMIT_MARGIN if self.journal else 0)
+
     def blocked(self, refresh: bool) -> str:
         if self._rejected_for is not None:
             return "认证明确拒绝，已暂停自动登录，请检查并更新账号或密码"
         now = self.clock()
         until, reason = self._next, "冷却中"
-        limits = [(self._attempts, self.LOGIN_WINDOW, self.LOGIN_LIMIT)]
+        limits = [(self._attempts, self.login_window, self.LOGIN_LIMIT)]
         if refresh:
             limits += [
                 (self._refreshes, self.REFRESH_WINDOW, self.REFRESH_LIMIT),
@@ -184,7 +198,7 @@ class Recovery:
                 history.popleft()
             if len(history) >= limit and history[0] + window > until:
                 until = history[0] + window
-                reason = f"已达 {window // 3600} 小时 {limit} 次上限"
+                reason = f"已达 {int(window // 3600)} 小时 {limit} 次上限"
         return f"{reason}，至少 {math.ceil(until - now)} 秒后才可重试" if until > now else ""
 
     def reserve(self, refresh: bool) -> None:
@@ -200,18 +214,49 @@ class Recovery:
         self._next = now + delays[min(self._failures, len(delays) - 1)]
         self._failures += 1
         if self.journal:
-            self._save_limits()
+            changes = {}
+            if self.journal.record.extra in ("retry", "armed"):
+                if (not self.extra_permitted or self.journal.record.extra != "retry"
+                        or self.journal.now() >= self.journal.record.extra_until):
+                    raise ProtectionError("追加登录未获授权")
+                # Persist consumption even if the process dies before the
+                # challenge returns. Only this live round may arm a pair.
+                changes.update(campus="verify", extra="sent")
+            self._save_limits(**changes)
 
     def _save_limits(self, **changes) -> None:
         now, wall = self.clock(), self.journal.now()
         def offsets(queue, window):
             return [wall - max(0, now - t) for t in queue if 0 <= now - t < window]
         self.journal.update(
-            logins=offsets(self._attempts, self.LOGIN_WINDOW),
+            logins=offsets(self._attempts, self.login_window),
             refreshes=offsets(self._refreshes, self.REFRESH_WINDOW),
             all_refreshes=offsets(self._global_refreshes, self.REFRESH_WINDOW),
             next_login=wall + max(0, self._next - now), failures=self._failures, **changes,
         )
+
+    def pin_submission(self, **changes) -> None:
+        """Move the existing reservation, never charge another slot.
+
+        The lock spans reservation, preparation, the wire callback and
+        verification. A resumed pair cannot have a later ordinary submit.
+        """
+        if not self.journal:
+            return
+        if not self._attempts or not self.journal.record.logins:
+            raise ProtectionError("登录额度记录不完整，停止提交")
+        now = self.clock()
+        if not 0 <= now - self._attempts[-1] < self.login_window:
+            raise ProtectionError("登录预留已过期，停止提交")
+        self._attempts[-1] = now
+        self._save_limits(**changes)
+
+    def defer_auth(self):
+        """A transient or ambiguous service reply must not arm a new action."""
+        self.reset_evidence()
+        self._next = max(self._next, self.clock() + self.REFRESH_DELAYS[0])
+        if self.journal:
+            self._save_limits()
 
     def duplicate(self, proof: object) -> None:
         if self.fast and proof == self._proof and self.count >= self.MIN_CHECKS:
@@ -234,9 +279,13 @@ class Recovery:
         now = self.clock()
         if not self.fast or not self.armed:
             return "普通刷新或持续观察尚未达标"
-        if now < self._pair_next or self.journal.now() < record.campus_until:
+        if record.extra in ("armed", "retry"):
+            if (record.extra != "armed" or not self.extra_permitted
+                    or self.journal.now() >= record.extra_until):
+                return "未能确认本轮唯一的追加重登，保留原限额"
+        elif now < self._pair_next or self.journal.now() < record.campus_until:
             return "本机重登仍在 6 小时冷却中"
-        if sum(t + self.LOGIN_WINDOW > now for t in self._attempts) >= self.LOGIN_LIMIT:
+        if sum(t + self.login_window > now for t in self._attempts) >= self.LOGIN_LIMIT:
             return "本小时登录额度不足，保留当前会话"
         return ""
 
@@ -254,12 +303,14 @@ class Recovery:
             raise ProtectionError(problem)
         now = self.clock()
         old = self.journal.record, self._next, self._pair_next, self._attempts.copy()
-        while self._attempts and self._attempts[0] + self.LOGIN_WINDOW <= now:
+        while self._attempts and self._attempts[0] + self.login_window <= now:
             self._attempts.popleft()
         self._attempts.append(now)
         self._next = max(self._next, now + 600)
         self._pair_next = now + COOLDOWN
-        self._save_limits(campus="logout", campus_until=self.journal.now() + COOLDOWN)
+        self._save_limits(campus="logout", campus_until=self.journal.now() + COOLDOWN,
+                          extra="spent" if self.journal.record.extra == "armed" else "",
+                          extra_until=0)
         return old, self.journal.record.serial
 
     def cancel_unwritten(self, reservation) -> None:
@@ -271,5 +322,6 @@ class Recovery:
         # Journal.update also compares the entire record under its OS lock.
         # Any failure, ambiguity or crash leaves the durable intent in force.
         self.journal.update(campus="ready", campus_until=prior.campus_until,
-                            next_login=prior.next_login, logins=prior.logins)
+                            next_login=prior.next_login, logins=prior.logins,
+                            extra=prior.extra, extra_until=prior.extra_until)
         self._next, self._pair_next, self._attempts = deadline, pair_next, attempts

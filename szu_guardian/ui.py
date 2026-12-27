@@ -185,6 +185,7 @@ class GuardianApp:
         self.tray_notice_shown = False
         self._app_alert = False
         self._app_state = ""
+        self._cancel_alert = False
         self._alert_after = 0.0
         self.busy = False
         self.manual_thread = None
@@ -366,6 +367,9 @@ class GuardianApp:
         self.relogin_button.setToolTip("教学 / 办公区。与自动重登共用断网证据、限额和远程保护")
         row.addSpacing(8)
         row.addWidget(self.relogin_button)
+        self.cancel_button = button("重试保存取消", self._retry_cancel)
+        self.cancel_button.hide()
+        row.addWidget(self.cancel_button)
         row.addStretch()
         layout.addLayout(row)
         self.hover_lifts = [HoverLift(self.check_button), HoverLift(self.stop_button)]
@@ -497,10 +501,19 @@ class GuardianApp:
         self.relogin.toggled.connect(self._save_protection)
         body.addWidget(self.relogin)
         hint = label("教学 / 办公区开启强制直连时，正常约每 45 秒检测。确认持续全断且普通刷新无效后，"
-                     "争取在断网 5 分钟内重登。远控中、状态不明或限频时暂缓。"
+                     "条件齐备时，争取从断网起 5 分钟内提交首次配对登录。远控中、状态不明或限频时暂缓。"
                      "仅代理故障时保留连接，请手动检查 FlClash。", "muted")
         hint.setWordWrap(True)
         body.addWidget(hint)
+        self.exit_flclash = Switch("重登后国内仍不通时，强制结束 FlClash 再恢复一轮", self.config.exit_flclash)
+        self.exit_flclash.toggled.connect(self._save_protection)
+        body.addWidget(self.exit_flclash)
+        extra_hint = label("默认关闭。强制结束可能中断代理连接、丢失未保存设置。确认仅本轮结束的 FlClash "
+                           "留下手动系统代理时，还会关闭当前用户默认连接的手动代理开关，保留地址和例外。"
+                           "不动虚拟网卡，不重启代理。确认释放后仍断网时按原限频最多追加一轮。"
+                           "按监听归属判断，无法追溯最初设置者，可能漏掉同值重设或末次检查到写入之间的变化。", "muted")
+        extra_hint.setWordWrap(True)
+        body.addWidget(extra_hint)
         self.restart_uu = Switch('重连后重启 UU 远程', self.config.restart_uu_remote)
         self.direct_mode = Switch('检测与认证强制直连（绕过 Clash 等代理）', self.config.direct_mode)
         self.autostart = Switch('开机启动', self.config.autostart if self.preview else is_autostart_enabled() or self.config.autostart)
@@ -525,7 +538,17 @@ class GuardianApp:
         layout.addWidget(self._build_data_dir_card())
         layout.addWidget(self._build_log_dir_card())
         layout.addWidget(self._build_cache_card())
+        self.notices_button = button("开源许可与致谢", self._show_notices)
+        layout.addWidget(self.notices_button)
         layout.addStretch()
+
+    def _show_notices(self):
+        from .notices import NoticeDialog
+        viewer = NoticeDialog(self.window)
+        try:
+            viewer.exec()
+        finally:
+            viewer.deleteLater()
 
     def _build_data_dir_card(self) -> QFrame:
         frame, body = card()
@@ -747,7 +770,7 @@ class GuardianApp:
     # ------------------------------------------------------------------ settings
     def _read_form(self) -> AppConfig:
         config = AppConfig(username=self.username.text(), password=self.password.text(), zone=self.zone.currentData(), interval_minutes=self.interval.value(), autostart=self.autostart.isChecked(), start_on_launch=self.start_on_launch.isChecked(), direct_mode=self.direct_mode.isChecked(), restart_uu_remote=self.restart_uu.isChecked(),
-                           relogin=self.relogin.isChecked())
+                           relogin=self.relogin.isChecked(), exit_flclash=self.exit_flclash.isChecked())
         config.validate()
         return config
 
@@ -795,7 +818,8 @@ class GuardianApp:
         if not self.config.username and not self.username.text() and not self.password.text():
             try:
                 from dataclasses import replace
-                flags = replace(self.config, relogin=self.relogin.isChecked())
+                flags = replace(self.config, relogin=self.relogin.isChecked(),
+                                exit_flclash=self.exit_flclash.isChecked())
                 self.store.save(flags, options_only=True)
                 self.config = flags
             except (OSError, ValueError) as exc:
@@ -812,9 +836,28 @@ class GuardianApp:
         if count:
             title += " · 已复测三轮"
         text = title + (" · " + message if message else "")
+        if self._cancel_alert:
+            text = "取消补登未保存。重启可能按旧记录补登一次，请保持暂停，检查存储后重试保存。"
+        self.relogin_button.setVisible(not self._cancel_alert)
+        self.cancel_button.setVisible(self._cancel_alert)
+        self.cancel_button.setEnabled(not self.monitor.running and not self.is_exiting)
         self.guard_status.setToolTip(text)
         self.guard_status.setText(text if len(text) <= 62 else text[:60] + "…")
         self.relogin_button.setEnabled(enabled and self.monitor.running and not self.is_exiting)
+
+    def _retry_cancel(self):
+        if self._cancel_alert and not self.is_exiting and not self.monitor.running:
+            if not self.monitor.retry_cancellation():
+                self._protection_status()
+            self._poll()
+
+    def _show_cancel_risk(self):
+        self._protection_status()
+        self.status_badge.set_dot(WARN_COLOR)
+        self.status_badge.setText("取消未保存")
+        self.island_title = "取消补登未保存 · 重启可能恢复旧记录"
+        self.tray.setToolTip(self.island_title)
+        self.tray.setIcon(self._tray_icon("busy"))
 
     def _request_relogin(self):
         if self.preview or self.is_exiting or not self.monitor.running or not self.config.relogin:
@@ -1057,12 +1100,36 @@ class GuardianApp:
     def _apply_event(self, event: MonitorEvent) -> None:
         from dataclasses import replace
         event = replace(event, message=safe_line(event.message, (self.config.username, self.config.password)))
+        if event.state == "note" and event.app_state == "cancel_pending":
+            if (not self._cancel_alert and not self.preview and self.tray.isVisible()
+                    and self.tray.supportsMessages()):
+                self.tray.showMessage("取消补登未保存", "重启可能按旧记录补登一次。请保持暂停，检查存储后重试保存。",
+                                      QSystemTrayIcon.MessageIcon.Warning, 10000)
+            self._cancel_alert = True
+            self._show_cancel_risk()
+        elif event.state == "note" and event.app_state == "cancel_saved":
+            self._cancel_alert = False
+            self._protection_status("原补登已取消")
+            if not self.monitor.running:
+                self.status_badge.setText("已暂停")
+                self.status_badge.set_dot(QColor("#9AA8B8"))
+                self.island_title = "守护已暂停"
+                self.tray.setToolTip("校园网守护 · " + self.island_title)
+                self.tray.setIcon(self._tray_icon("stopped"))
+            self._refresh_island()
         if event.state == "protection":
             now = time.monotonic()
             if event.generation >= 0 and (self.monitor.generation != event.generation
                                          or not 0 <= now - event.issued_at <= 30):
                 return
             self._app_state = event.app_state
+            if event.app_state == "exit_wait" and not getattr(self, "_exit_alert", False):
+                self._exit_alert = True
+                if not self.preview and self.tray.isVisible() and self.tray.supportsMessages():
+                    self.tray.showMessage("请确认 FlClash 已退出", event.message,
+                                          QSystemTrayIcon.MessageIcon.Warning, 10000)
+            elif event.app_state != "exit_wait":
+                self._exit_alert = False
             if event.app_state == "alert" and not self._app_alert:
                 self._app_alert = True
                 # One toast per incident. Never queue a missed notification
@@ -1150,6 +1217,8 @@ class GuardianApp:
             self.status_badge.set_dot(WARN_COLOR)
             self.status_title.setText("应用可用" if app_only else "直连可用")
             self.island_title = "应用可用 · 直连待核实" if app_only else "国内直连可用 · 应用待核实"
+        if self._cancel_alert:
+            self._show_cancel_risk()
         self._refresh_island()
         self.tray.setToolTip('校园网守护 · ' + self.island_title)
 
@@ -1257,6 +1326,12 @@ class GuardianApp:
         if self.monitor.running or self.busy:
             QTimer.singleShot(200, self._finish_exit)
             return
+        # The worker may have emitted its final cancellation warning
+        # immediately before exiting, between two normal UI polls.
+        self._poll()
+        if self._cancel_alert and not self.preview:
+            QMessageBox.warning(self.window, "取消补登未保存",
+                                "退出后重启可能按旧记录补登一次。请先检查本机存储与校园登录状态。")
         self.net_watch.stop()
         self.tray.hide()
         run_marker.end(self.data_dir)

@@ -20,6 +20,7 @@ class AppConfig:
     direct_mode: bool = True
     restart_uu_remote: bool = True
     relogin: bool = True
+    exit_flclash: bool = False
     # Opaque revision changes only after saving a different credential pair.
     credential_revision: str = field(default="legacy", repr=False, compare=False)
     # Digest of the exact bytes saved by ConfigStore, including DPAPI
@@ -28,7 +29,7 @@ class AppConfig:
 
     def validate(self) -> None:
         if any(type(option) is not bool for option in (
-            self.direct_mode, self.restart_uu_remote, self.relogin,
+            self.direct_mode, self.restart_uu_remote, self.relogin, self.exit_flclash,
             self.start_on_launch, self.autostart,
         )):
             raise ValueError("守护开关的值无效，请重新保存设置")

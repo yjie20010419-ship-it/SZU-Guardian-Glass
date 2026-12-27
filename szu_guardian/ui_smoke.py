@@ -41,9 +41,13 @@ def render(destination: Path) -> None:
         if not app.window.grab().save(str(destination / (name + '.png'))):
             raise OSError('截图写入失败')
     settings = app.pages.widget(2)
-    settings.ensureWidgetVisible(app.relogin, 0, 110)
+    settings.ensureWidgetVisible(app.exit_flclash, 0, 175)
     _settle(app, 0.3)
     app.window.grab().save(str(destination / '安全重登.png'))
+    # Fail the packaged preview if a notice was omitted from the archive.
+    from .notices import DOCUMENTS, read
+    if not all(read(index).strip() for index in range(len(DOCUMENTS))):
+        raise OSError("缺少许可文件")
     app._select_page(0)
     alert = "国内直连可用，应用代理持续异常。请手动暂停 FlClash 复测，检查节点或虚拟网卡"
     app._apply_event(MonitorEvent("protection", alert, app_state="alert"))

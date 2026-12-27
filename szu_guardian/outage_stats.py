@@ -2,7 +2,7 @@
 
 An outage starts at the first warning that the network is down (expired
 authentication, or the direct internet probe failing) and ends at the next
-success line ("网络连接正常" / "已自动重连") or when the program stops.
+verified success line or when the program stops.
 """
 
 from __future__ import annotations
@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 
 DOWN_MARKERS = ("认证已失效", "直连外网不可用", "外网仍不可用", "检测或重连失败")
 UP_MARKERS = ("网络连接正常", "已自动重连")
+VERIFIED_DUAL = ("已确认本机新会话，国内直连与应用均已恢复",
+                 "已重新测通国内直连与应用，保留原操作限额",
+                 "国内访问已恢复，未确认本次登录建立了新会话")
 STOP_MARKERS = ("程序退出", "监控已停止")
 
 
@@ -49,7 +52,8 @@ def _is_down(level: str, message: str) -> bool:
 
 
 def _is_up(level: str, message: str) -> bool:
-    return level == "SUCCESS" and any(marker in message for marker in UP_MARKERS)
+    # An accepted login or a diagnostic about only one path is insufficient.
+    return level == "SUCCESS" and (message in VERIFIED_DUAL or any(marker in message for marker in UP_MARKERS))
 
 
 def compute_day(

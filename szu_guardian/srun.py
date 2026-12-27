@@ -217,49 +217,65 @@ class RateLimited(ConnectionError):
 
 def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
     """Classify locally. Never echo raw server text, IPs or request parameters."""
-    detail = " ".join(
-        str(data.get(k) or "") for k in (
-            "error", "res", "error_msg", "suc_msg", "ecode", "errcode", "msg", "message"
-        )
-    ).strip().casefold()
+    fields = ("error", "res", "error_msg", "suc_msg", "ecode", "errcode",
+              "code", "msg", "message")
+    codes = {k: str(data[k]).strip().casefold() if type(data.get(k)) in (str, int) else ""
+             for k in fields}
+    detail = " ".join(codes.values())
+    # Only explicit refusal is a sticky credential lock. Never upgrade an
+    # unfamiliar vendor code (including E2532) into a password diagnosis.
     refused = any(word in detail for word in (
         "password", "passwd", "user not found", "unknown user", "user_not_found",
         "authentication failed", "auth_error", "invalid user", "invalid account",
         "denied", "forbidden", "locked", "disabled", "banned", "captcha",
         "e2531", "e2553", "e2901", "e2902", "密码", "口令", "欠费", "禁用",
         "锁定", "冻结", "认证失败", "账号错误", "帐号错误", "用户不存在", "无权限",
-        "拒绝", "验证码", "设备数", "用户数", "终端数", "并发数", "超出上限",
+        "拒绝", "验证码", "设备数", "用户数", "终端数", "并发数", "余额不足",
+        "余额上限", "余额超出上限", "账号上限", "帐号上限", "账户上限",
     ))
     if refused:
         return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
+    # An explicit frequency limit is temporary even if the same message
+    # contains the generic word "limit" or an already-online marker.
     if any(word in detail for word in (
-        "rate limit", "too many requests", "too_many", "frequent", "frequency",
-        "频繁", "限流", "次数过多", "稍后再试", "操作过快", "429",
+        "rate limit", "rate_limit", "speed_limit", "too many requests", "too_many",
+        "frequent", "frequency", "频率", "频繁", "限流", "次数过多", "操作过快",
+        "间隔太短", "间隔过短", "429",
     )):
         return SrunLoginResult(False, "认证服务限流", client_ip, limited=True)
+    if "超出上限" in detail:
+        return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
+    if "稍后再试" in detail:
+        return SrunLoginResult(False, "认证服务限流", client_ip, limited=True)
+
+    unknown = SrunLoginResult(False, "认证回复不明确，保留冷却", client_ip)
+    if (any(data.get(k) is not None and type(data[k]) not in (str, int) for k in fields)
+            or any(k.casefold() != k for k in data if k.casefold() in fields)
+            or any(codes[k] not in {"", "0", "e0000", "ok"} for k in ("ecode", "errcode", "code"))
+            or re.search(r"\be(?!0000\b)\d{4}\b", detail)
+            or any(k in detail for k in (
+                "timeout", "timed out", "not responding", "busy", "try again", "unavailable",
+                "超时", "稍后", "繁忙", "无响应", "无应答", "网络异常", "服务异常"))):
+        return unknown
     if any(word in detail for word in (
         "already online", "already_online", "has_been_online", "已在线",
         "已经在线", "已登录", "已经登录", "重复登录",
     )):
         markers = {"ip_already_online_error", "already_online_error", "already_online",
                    "user_already_online_error", "has_been_online", "已在线", "已经在线"}
-        codes = [str(data.get(k) or "").strip().casefold() for k in ("error", "res", "suc_msg", "error_msg")]
-        duplicate = (any(code in markers for code in codes)
-                     and all(code in markers or code in {"", "ok"} for code in codes[:2]))
+        # A human-readable hint is sufficient to display a message, never
+        # to authorise logout. All supplied result fields must agree.
+        duplicate = (any(codes[k] in markers for k in ("error", "res", "suc_msg", "error_msg"))
+                     and all(value in markers or value in {"", "ok", "0", "e0000"}
+                             for value in codes.values()))
         return SrunLoginResult(False, "认证服务返回已在线", client_ip, already_online=True,
                                duplicate_code=duplicate)
     if (data.get("error") in ("ok", None, "") and data.get("res") in ("ok", None, "")
-            and (data.get("error") == "ok" or data.get("res") == "ok" or data.get("st") == 1)):
+            and (data.get("error") == "ok" or data.get("res") == "ok" or data.get("st") == 1)
+            and codes["error_msg"] in ("", "ok")
+            and not any(w in detail for w in ("error", "failed", "failure", "失败", "异常"))):
         return SrunLoginResult(True, "认证服务已接受登录", client_ip)
-    transient = any(word in detail for word in (
-        "timeout", "timed out", "not responding", "busy", "try again", "unavailable",
-        "network", "超时", "稍后", "繁忙", "无响应", "无应答", "网络异常", "服务异常",
-    ))
-    # An unrecognised explicit denial is safer to stop on than to repeat.
-    return SrunLoginResult(
-        False, "认证服务暂未接受登录" if transient else "认证服务未批准登录",
-        client_ip, rejected=bool(detail) and not transient,
-    )
+    return unknown
 
 
 class SrunClient:
@@ -390,7 +406,7 @@ class SrunClient:
             raise RateLimited()
         if result.rejected:
             raise LoginRefused()
-        return answer.get("error") == "ok" and answer.get("res") in (None, "", "ok")
+        return result.success and answer.get("error") == "ok"
 
     def discover_ac_id(self) -> str:
         try:
@@ -420,11 +436,23 @@ class SrunClient:
         user, ip = data.get("user_name", ""), data.get("online_ip", "")
         if online is False and not ip:
             ip = data.get("client_ip") or data.get("user_ip") or ""
+        # A rate limit, contradictory result or alias in status data is
+        # not a verified session, even if the normal identity fields exist.
+        auxiliary = {k: v for k, v in data.items() if k.casefold() in
+                     {"error_msg", "suc_msg", "ecode", "errcode", "msg", "message"}}
+        if online is False and auxiliary.get("error_msg") in ("not_online_error", "用户不在线"):
+            auxiliary.pop("error_msg")
+        verdict = login_reply({"error": "ok", **auxiliary})
+        if verdict.limited or login_reply(data).limited:
+            raise RateLimited("认证状态查询受限")
         valid = (isinstance(user, str) and isinstance(ip, str) and "code" not in data
+                 and verdict.success
                  and (data.get("res") in ("", None, code)
                       or online is False and data.get("res") in ("fail", "error"))
                  and not any(k.casefold() != k for k in data if k.casefold() in {
-                     "error", "res", "user_name", "online_ip", "add_time", "online_device_detail"}))
+                     "error", "res", "code", "user_name", "online_ip", "add_time", "online_device_detail",
+                     "online_device_count", "online_device_num", "device_count", "session_id", "ac_id",
+                     "client_ip", "user_ip", "user_mac", "online_mac"}))
         raw = data.get("online_device_detail", {})
         if isinstance(raw, str):
             try:
@@ -457,7 +485,9 @@ class SrunClient:
         token = hardware = ""
         if len(devices) == 1:
             key, device = next(iter(raw.items()))
-            if (not isinstance(device.get("ip"), str) or device.get("user_name", user) != user
+            if (any(k.casefold() != k for k in device if k.casefold() in
+                    {"user_name", "session_id", "ip", "mac"})
+                    or not isinstance(device.get("ip"), str) or device.get("user_name", user) != user
                     or device.get("ip") != ip or not key):
                 valid = False
             token = str((key, device.get("session_id"), data.get("session_id"), device.get("mac")))
@@ -489,9 +519,12 @@ class SrunClient:
             "/cgi-bin/get_challenge",
             {"callback": "_", "username": self.username, "ip": ""},
         )
+        classification = login_reply(challenge_data)
         if (challenge_data.get("error") not in ("ok", None, "")
-                or challenge_data.get("res") not in ("ok", None, "")):
-            return login_reply(challenge_data)
+                or challenge_data.get("res") not in ("ok", None, "")
+                or not classification.success and any(k in challenge_data for k in
+                    ("error", "res", "error_msg", "suc_msg", "ecode", "errcode", "msg", "code", "message"))):
+            return classification
 
         if self.required_ac and (challenge_data.get("error") != "ok"
                                  or not isinstance(challenge_data.get("challenge"), str)):
