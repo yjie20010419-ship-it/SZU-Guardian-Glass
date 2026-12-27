@@ -290,7 +290,7 @@ class ExtraRound:
             return self._result(self.flow.remote.reason + "，暂缓退出 FlClash", notes)
         start = self.state.clock()
         client._fresh_sessions()
-        if client._teaching_srun_client(cfg).live_access_id() != i.access:
+        if self.flow.entry_id(client, cfg) != i.access:
             return self._finish("认证入口变化，不请求退出", notes)
         if not self._identity(self.flow._fresh_status(client, cfg, notes)):
             return self._finish("原校园会话无法核实", notes)
@@ -374,7 +374,7 @@ class ExtraRound:
             start = self.state.clock()
             route.validate_campus()
             i.routes.verify(route, refresh=True)
-            if (client._teaching_srun_client(cfg).live_access_id() != i.access
+            if (self.flow.entry_id(client, cfg) != i.access
                     or not self._identity(self.flow._fresh_status(client, cfg, notes), offline=offline)
                     or not baseline.matches() or not physical()):
                 return invalid("未核实原认证状态、设置或校园出口")

@@ -20,7 +20,7 @@ from .models import (
 )
 from .paths import DORMITORY_LOGIN_URL, Quality, portal_hint
 from .recovery import Recovery
-from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, login_reply, retry_after_seconds
+from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, _check_http_limit, login_reply
 from .safety import ProtectionError
 
 
@@ -445,23 +445,15 @@ class NetworkClient:
             self._mark_submitted()
             response = self.portal_session.get(DORMITORY_LOGIN_URL, params=params, timeout=(4, 10),
                                                allow_redirects=False)
-        if response.status_code == 429:
-            # A 429 is conclusive even with an empty, invalid or success
-            # body. A longer explicit JSONP wait can only extend the limit.
-            try:
-                body_wait = login_reply(_parse_jsonp_object(response.text)).retry_after
-            except (ConnectionError, ValueError, TypeError):
-                body_wait = 0
-            raise RateLimited(seconds=max(retry_after_seconds(response), body_wait))
+        _check_http_limit(response)
         if response.status_code in (401, 403):
             raise LoginRefused("宿舍区认证被拒绝")
         if 300 <= response.status_code < 400:
             raise UnsafeLogin("宿舍认证返回跳转，未跟随")
         response.raise_for_status()
         payload = _parse_jsonp_object(response.text)
+        _check_http_limit(response, payload)
         reply = login_reply(payload)
-        if reply.limited:
-            raise RateLimited(seconds=max(retry_after_seconds(response), reply.retry_after))
         if reply.rejected:
             raise LoginRefused("宿舍区认证被拒绝")
         message = str(payload.get("msg", "")).strip()
@@ -787,9 +779,33 @@ class NetworkClient:
                 self.protection.extra.after_attempt(self, self._settings, refresh, result)
         return self._send_attempt(config, notes, progress, refresh=refresh)
 
+    def _dormitory_wait(self, notes, reason, *, submitted=False):
+        # A service limit alone is not an outage. Use the same independent
+        # checks on the first response and each later blocked attempt.
+        available = False
+        if self.protection and self._can_submit():
+            report = self.protection.paths(self.direct_route, outage=True, regions=True)
+            notes.append(report.label())
+            if self._can_submit():
+                if report.good:
+                    self.recovery.recovered()
+                    available = True
+                    reason = "网络连接正常，国内直连与应用均已恢复。" + reason
+                # A portal redirect alone is not proof of a timed outage.
+                elif (report.routing and report.routing.verified
+                      and report.direct is report.app is Quality.DOWN):
+                    reason = "直连外网不可用，国内应用也未测通。" + reason
+                elif report.direct is Quality.UP or report.app is Quality.UP:
+                    available = True
+                    reason = report.label() + "。" + reason
+        return ConnectionResult(available, f"{reason}。{self.recovery.blocked(False)}",
+                                notes=tuple(notes), login_attempted=submitted, check_uu=False)
+
     def _send_attempt(self, config, notes, progress, *, refresh):
         state = self.recovery
         blocked = state.blocked(refresh)
+        if blocked and config.zone == ZONE_DORMITORY and self.protection:
+            return self._dormitory_wait(notes, "未重新提交宿舍区认证")
         if blocked or not self._can_submit():
             if refresh:
                 state.reset_evidence()
@@ -820,16 +836,9 @@ class NetworkClient:
             # The service deadline is already durable. A simultaneous
             # return of Internet access is not proof of a successful login
             # and must not schedule a UU operation or reset the deadline.
-            restored = False
-            if not teaching and self.protection and self._submitted and self._can_submit():
-                report = self.protection.paths(self.direct_route, outage=True)
-                notes.append(report.label())
-                if report.good and self._can_submit():
-                    restored = True
-                    state.recovered()
-            detail = ("网络连接正常，国内直连与应用均已恢复。认证服务限流，未确认登录" if restored
-                      else "认证服务限流，已停止本轮操作")
-            return ConnectionResult(restored, f"{detail}。{state.blocked(refresh)}",
+            if not teaching:
+                return self._dormitory_wait(notes, "认证服务限流，未确认登录", submitted=self._submitted)
+            return ConnectionResult(False, f"认证服务限流，已停止本轮操作。{state.blocked(refresh)}",
                                     notes=tuple(notes), login_attempted=self._submitted, check_uu=False)
         except LoginRefused:
             state.reject(config.username, config.password)

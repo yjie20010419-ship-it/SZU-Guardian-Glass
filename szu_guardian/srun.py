@@ -261,15 +261,31 @@ def retry_after_seconds(response) -> int:
     return max(0, ceil(target - (time() if origin is None else origin)))
 
 
-def _check_http_limit(response):
+_REPLY_FIELDS = ("error", "res", "error_msg", "suc_msg", "ecode", "errcode",
+                 "code", "msg", "message")
+
+
+def _check_http_limit(response, payload=None):
+    """A 429 is authoritative even if a portal also claims success or refusal.
+
+    On a 2xx reply a Retry-After header alone is not evidence of a limit.
+    Only trust retry instructions from recognized fields of a parsed reply.
+    """
     if response.status_code == 429:
-        raise RateLimited(seconds=retry_after_seconds(response))
+        try:
+            payload = _parse_jsonp(getattr(response, "text", ""))
+        except (ConnectionError, AttributeError, TypeError):
+            payload = {}
+    elif payload is None or not login_reply(payload).limited:
+        return
+    wait = max((_wait_seconds(payload[key]) for key in _REPLY_FIELDS
+                if isinstance(payload.get(key), str)), default=0)
+    raise RateLimited(seconds=max(retry_after_seconds(response), wait))
 
 
 def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
     """Classify locally. Never echo raw server text, IPs or request parameters."""
-    fields = ("error", "res", "error_msg", "suc_msg", "ecode", "errcode",
-              "code", "msg", "message")
+    fields = _REPLY_FIELDS
     codes = {k: str(data[k]).strip().casefold() if type(data.get(k)) in (str, int) else ""
              for k in fields}
     detail = " ".join(codes.values())
@@ -277,10 +293,10 @@ def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
     # unfamiliar vendor code (including E2532) into a password diagnosis.
     refused = any(word in detail for word in (
         "password", "passwd", "user not found", "unknown user", "user_not_found",
-        "authentication failed", "auth_error", "invalid user", "invalid account",
+        "auth_error", "invalid user", "invalid account",
         "denied", "forbidden", "locked", "disabled", "banned", "captcha",
         "e2531", "e2553", "e2901", "e2902", "密码", "口令", "欠费", "禁用",
-        "锁定", "冻结", "认证失败", "账号错误", "帐号错误", "用户不存在", "无权限",
+        "锁定", "冻结", "账号错误", "帐号错误", "用户不存在", "无权限",
         "拒绝", "验证码", "设备数", "用户数", "终端数", "并发数", "余额不足",
         "余额上限", "余额超出上限", "账号上限", "帐号上限", "账户上限",
     ))
@@ -297,7 +313,9 @@ def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
                 "间隔太短", "间隔过短",
             ))):
         return SrunLoginResult(False, "认证服务限流", client_ip, limited=True, retry_after=retry_after)
-    if "超出上限" in detail:
+    # A generic failure prefix can introduce an explicit frequency limit.
+    # Specific credential errors above still require a user correction.
+    if any(word in detail for word in ("认证失败", "authentication failed", "超出上限")):
         return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
     if "稍后再试" in detail:
         return SrunLoginResult(False, "认证服务限流", client_ip, limited=True)
@@ -398,20 +416,22 @@ class SrunClient:
         if 300 <= response.status_code < 400:
             raise UnsafeLogin("认证服务返回跳转，未跟随")
         response.raise_for_status()
-        return _parse_jsonp(response.text)
+        data = _parse_jsonp(response.text)
+        _check_http_limit(response, data)
+        return data
 
     def live_access_id(self) -> str:
         """No default, cross-host redirect, ambiguous access ID or unverified TLS."""
         from urllib.parse import urljoin, urlsplit
         for path in ("/", "/index_1.html"):
             response = self._get(path, timeout=(3, 5))
+            _check_http_limit(response)
             location = response.headers.get("Location", "")
             if location:
                 target = urlsplit(urljoin(SRUN_BASE_URL, location))
                 if (target.scheme != "https" or target.hostname != "net.szu.edu.cn"
                         or target.port not in (None, 443) or target.username or target.password):
                     raise UnsafeLogin("认证入口已变化")
-            _check_http_limit(response)
             if response.status_code not in (200, 301, 302, 303, 307, 308):
                 raise UnsafeLogin("认证入口状态不可信")
             choices = set(re.findall(r"(?<![\w])ac_id=([1-9][0-9]{0,5})(?![\w])",

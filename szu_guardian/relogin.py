@@ -181,6 +181,15 @@ class ProtectedFlow:
         client._fresh_sessions()
         return client._teaching_status(cfg, notes)
 
+    def entry_id(self, client, cfg):
+        # A final read can run inside urllib3's send(). Save the deadline
+        # before an OSError is converted into a generic connection failure.
+        try:
+            return client._teaching_srun_client(cfg).live_access_id()
+        except RateLimited as limit:
+            self.state.defer_auth(limit.seconds)
+            raise ProtectionError("认证入口限流，已保留冷却并停止本轮操作") from None
+
     def _authority(self, client, cfg, ctx, *, offline):
         if not self._allowed(client, cfg, ctx):
             raise ProtectionError("已取消、换网或设置变化，停止本次重登")
@@ -201,7 +210,7 @@ class ProtectedFlow:
         # entry lookup *before* probing the domestic paths on new sockets.
         began = self.state.clock()
         client._fresh_sessions()
-        if client._teaching_srun_client(cfg).live_access_id() != ctx.access_id or client.cancelled():
+        if self.entry_id(client, cfg) != ctx.access_id or client.cancelled():
             raise ProtectionError("提交前认证入口已变化或已取消")
         if not 0 <= self.state.clock() - began <= 6:
             raise RemoteHold("认证入口复核超时", timeout=True)
@@ -576,7 +585,7 @@ class ProtectedFlow:
                 return self._stop("无法核对物理出口，请稍后重新确认手动登录", notes)
             return self._waiting("物理出口暂未核实", notes)
         try:
-            access = client._teaching_srun_client(cfg).live_access_id()
+            access = self.entry_id(client, cfg)
             if (not self.link(route, report.routing)
                     or _binding(record.ticket, cfg, route, report.routing, access) != record.binding):
                 self.abandon()
