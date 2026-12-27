@@ -563,7 +563,8 @@ class NetworkClient:
             # a stale offline report can outlive domestic recovery.
             self._last_device_summary = None
             self.recovery.reset_evidence()
-            if progress:
+            spent = self.protection and self.recovery.journal.record.extra == "spent"
+            if progress and not spent:
                 progress("检测到校园网认证已失效（not_online_error），正在核实网络…")
             if self.recovery.extra_permitted:
                 # This is a continuation of the original verified SRun
@@ -579,10 +580,14 @@ class NetworkClient:
                 if current.dormitory_portal and not current.connected:
                     config = replace(config, zone=ZONE_DORMITORY)
                     expired = False
-            if expired and self.protection and self.recovery.journal.record.extra == "spent":
+            if expired and spent:
                 decision = self.protection.extra.expired_after_release(self, config, status, notes)
                 if decision is not None:
                     return decision
+                # A stale portal message alone is not a new outage. Do
+                # not warn (or start another outage timer) before rechecking.
+                if progress:
+                    progress("复测确认校园网认证已失效，准备普通登录…")
         else:
             current = self.check_connection()
             if self.protection and self.recovery.extra_permitted and current.dormitory_portal:

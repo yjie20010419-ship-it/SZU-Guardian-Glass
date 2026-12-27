@@ -195,7 +195,7 @@ class ExtraRound:
             return self._result("复核期间已暂停、换网或超时，等待重新检测", notes)
         if report.good:
             self.state.recovered()
-            return ConnectionResult(True, "国内直连与应用均已复测通过。认证页仍显示离线，暂不登录",
+            return ConnectionResult(True, "网络连接正常，国内直连与应用均已复测通过。认证页仍显示离线，暂不登录",
                                     notes=tuple(notes), check_uu=False)
         if not report.down:
             available = report.app is Quality.UP or report.direct is Quality.UP

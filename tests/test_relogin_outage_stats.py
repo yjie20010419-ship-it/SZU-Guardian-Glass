@@ -106,6 +106,40 @@ class ReloginOutageTests(unittest.TestCase):
                 finally:
                     self.doCleanups()
 
+    def test_residual_offline_portal_does_not_restart_outage_after_release(self):
+        from exit_lab import Desktop
+        for transition in ("during release", "later", "after restart"):
+            with self.subTest(transition=transition):
+                try:
+                    desk = Desktop(self)
+                    lab = desk.lab
+                    app = self.preview(lab)
+                    desk.on_close = desk.leave_proxy
+                    def cleared():
+                        lab.direct = lab.app = "ok"
+                        lab.online = transition == "later"
+                    desk.after_write = cleared
+                    def receive(_):
+                        app._poll()
+                        app._refresh_stats()
+                    lab.run(8, receive)
+                    lab.online = False
+                    if transition == "after restart":
+                        lab.restart()
+                        lab.controller.event_callback = app.events.put
+                    lab.run(11, receive)
+                    self.assertEqual(lab.actions, ["refresh", "logout", "login", "close", "manual-off"])
+                    self.assertEqual(lab.uu_calls, 0)
+                    self.assertEqual(app.status_title.text(), "已连接")
+                    self.assertNotIn("仍未恢复", app.stats_today.text())
+                    lab.clock.sleep(600)
+                    app.local_log = local_log.LocalLog(app.local_log.directory)
+                    day = outage_stats.compute_day(BASE.date(), app.local_log.read_entries())
+                    self.assertEqual(day.count, 1)
+                    self.assertFalse(day.longest.ongoing)
+                finally:
+                    self.doCleanups()
+
     def test_login_acceptance_partial_access_or_failure_never_ends_the_outage(self):
         for condition in ("direct", "app", "no-internet", "still", "rejected"):
             with self.subTest(condition=condition):
