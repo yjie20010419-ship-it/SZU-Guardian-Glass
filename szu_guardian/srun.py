@@ -14,6 +14,9 @@ import json
 import ipaddress
 import re
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from math import ceil
+from time import time
 from typing import Any, Callable
 
 import requests
@@ -235,10 +238,32 @@ def _wait_seconds(text):
                 for value, unit in _RETRY_WAIT.findall(text)), default=0)
 
 
+def retry_after_seconds(response) -> int:
+    """Only used after a limit is established. Recovery also enforces its local floor."""
+    headers = getattr(response, "headers", {})
+    value = str(headers.get("Retry-After", "")).strip()
+    if re.fullmatch(r"[0-9]{1,8}", value):
+        return int(value)
+    if not value or len(value) > 128:
+        return 0
+
+    def instant(text):
+        try:
+            stamp = parsedate_to_datetime(text)
+            return stamp.timestamp() if stamp.tzinfo else None
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    target = instant(value)
+    if target is None:
+        return 0
+    origin = instant(str(headers.get("Date", ""))[:128])
+    return max(0, ceil(target - (time() if origin is None else origin)))
+
+
 def _check_http_limit(response):
     if response.status_code == 429:
-        delay = str(getattr(response, "headers", {}).get("Retry-After", "")).strip()
-        raise RateLimited(seconds=int(delay) if re.fullmatch(r"[0-9]{1,8}", delay) else 0)
+        raise RateLimited(seconds=retry_after_seconds(response))
 
 
 def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:

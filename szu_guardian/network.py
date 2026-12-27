@@ -20,7 +20,7 @@ from .models import (
 )
 from .paths import DORMITORY_LOGIN_URL, Quality, portal_hint
 from .recovery import Recovery
-from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, login_reply
+from .srun import LoginRefused, RateLimited, SrunClient, SrunStatus, UnsafeLogin, login_reply, retry_after_seconds
 from .safety import ProtectionError
 
 
@@ -445,20 +445,30 @@ class NetworkClient:
             self._mark_submitted()
             response = self.portal_session.get(DORMITORY_LOGIN_URL, params=params, timeout=(4, 10),
                                                allow_redirects=False)
+        if response.status_code == 429:
+            # A 429 is conclusive even with an empty, invalid or success
+            # body. A longer explicit JSONP wait can only extend the limit.
+            try:
+                body_wait = login_reply(_parse_jsonp_object(response.text)).retry_after
+            except (ConnectionError, ValueError, TypeError):
+                body_wait = 0
+            raise RateLimited(seconds=max(retry_after_seconds(response), body_wait))
         if response.status_code in (401, 403):
             raise LoginRefused("宿舍区认证被拒绝")
         if 300 <= response.status_code < 400:
             raise UnsafeLogin("宿舍认证返回跳转，未跟随")
         response.raise_for_status()
         payload = _parse_jsonp_object(response.text)
+        reply = login_reply(payload)
+        if reply.limited:
+            raise RateLimited(seconds=max(retry_after_seconds(response), reply.retry_after))
+        if reply.rejected:
+            raise LoginRefused("宿舍区认证被拒绝")
         message = str(payload.get("msg", "")).strip()
         if payload.get("result") in (1, "1", True) or message.lower() in ("success", "认证成功"):
             return "宿舍区认证服务已接受登录"
-        reply = login_reply(payload)
         if reply.already_online:
             return reply.message
-        if reply.rejected:
-            raise LoginRefused("宿舍区认证被拒绝")
         raise ConnectionError("宿舍区认证未确认")
 
     def _login_teaching(self, config: AppConfig) -> str:
@@ -595,12 +605,13 @@ class NetworkClient:
         if expired:
             if self.protection:
                 self.protection.invalidate()
-            # Original fast path except after a spent extra round, where
-            # a stale offline report can outlive domestic recovery.
+            # In automatic selection and after a completed extra round an
+            # offline portal can outlive domestic recovery. Do not announce
+            # or count an outage until the access checks below confirm it.
             self._last_device_summary = None
             self.recovery.reset_evidence()
             spent = self.protection and self.recovery.journal.record.extra == "spent"
-            if progress and not spent:
+            if progress and not spent and not (self.protection and config.zone == ZONE_AUTO):
                 progress("检测到校园网认证已失效（not_online_error），正在核实网络…")
             if self.recovery.extra_permitted:
                 # This is a continuation of the original verified SRun
@@ -806,8 +817,20 @@ class NetworkClient:
             return stop.decision
         except RateLimited as exc:
             state.defer_auth(exc.seconds)
-            return ConnectionResult(False, "认证服务限流，已停止本轮操作并保留冷却",
-                                    notes=tuple(notes), check_uu=False)
+            # The service deadline is already durable. A simultaneous
+            # return of Internet access is not proof of a successful login
+            # and must not schedule a UU operation or reset the deadline.
+            restored = False
+            if not teaching and self.protection and self._submitted and self._can_submit():
+                report = self.protection.paths(self.direct_route, outage=True)
+                notes.append(report.label())
+                if report.good and self._can_submit():
+                    restored = True
+                    state.recovered()
+            detail = ("网络连接正常，国内直连与应用均已恢复。认证服务限流，未确认登录" if restored
+                      else "认证服务限流，已停止本轮操作")
+            return ConnectionResult(restored, f"{detail}。{state.blocked(refresh)}",
+                                    notes=tuple(notes), login_attempted=self._submitted, check_uu=False)
         except LoginRefused:
             state.reject(config.username, config.password)
             return ConnectionResult(
