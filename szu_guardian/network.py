@@ -458,12 +458,27 @@ class NetworkClient:
         reply = login_reply(payload)
         if reply.rejected:
             raise LoginRefused("宿舍区认证被拒绝")
-        message = str(payload.get("msg", "")).strip()
-        if payload.get("result") in (1, "1", True) or message.lower() in ("success", "认证成功"):
-            return "宿舍区认证服务已接受登录"
         if reply.already_online:
             return reply.message
-        raise ConnectionError("宿舍区认证未确认")
+        # A successful send, a duplicate or a later working connection does
+        # not establish that this login was accepted. Require agreement from
+        # the supplied result fields before authorizing a post-login UU check.
+        result = payload.get("result")
+        positive = result is True or type(result) in (int, str) and result in (1, "1")
+        if "result" not in payload:
+            positive = str(payload.get("msg", "")).strip().casefold() in ("success", "认证成功")
+        neutral = {"", "0", "ok", "e0000"}
+        messages = neutral | {"success", "认证成功", "登录成功"}
+        for key, value in payload.items():
+            name = key.casefold()
+            if name in ("msg", "message", "suc_msg", "error_msg", "error", "res", "ecode", "errcode", "code", "result"):
+                if name != key or (name != "result" and str(value).strip().casefold() not in
+                                   (messages if name in ("msg", "message", "suc_msg") else neutral)):
+                    positive = False
+        if not positive:
+            raise ConnectionError("宿舍区认证未确认")
+        self._accepted = True
+        return "宿舍区认证服务已接受登录"
 
     def _login_teaching(self, config: AppConfig) -> str:
         if self.protection and self.recovery.journal.record.extra == "sent":
@@ -909,6 +924,9 @@ class NetworkClient:
                                     notes=tuple(notes), login_attempted=self._submitted, check_uu=False)
         except LoginRefused:
             state.reject(config.username, config.password)
+            if not teaching and self.protection:
+                return self._dormitory_guard(notes, connected=False, waiting="宿舍区登录未通过",
+                                             submitted=self._submitted)
             return ConnectionResult(
                 False, f"检测或重连失败：{state.blocked(refresh)}",
                 login_attempted=self._submitted, check_uu=False, notes=tuple(notes),
@@ -950,7 +968,7 @@ class NetworkClient:
                         state.reset_evidence()
                         return partial
                 state.recovered()
-                if (self.protection and teaching
+                if ((self.protection or not teaching)
                         and not (self._accepted and self._submitted and verified_owner)):
                     return ConnectionResult(True, "国内访问已恢复，未确认本次登录建立了新会话",
                                             verified.latency_ms, login_attempted=self._submitted,
@@ -999,5 +1017,7 @@ class NetworkClient:
         return ConnectionResult(
             False, f"{login_message}，外网仍不可用（{verified.message}{recheck}）；{state.blocked(refresh)}",
             login_attempted=self._submitted, notes=tuple(notes),
-            check_uu=not (self.protection and teaching),
+            # A later poll can independently verify domestic access. It
+            # must not inherit an ePortal restart from this failed check.
+            check_uu=teaching and not self.protection,
         )
