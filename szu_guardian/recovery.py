@@ -9,7 +9,7 @@ from collections import deque
 from typing import Callable
 
 from .models import ZONE_AUTO, ZONE_OFFICE
-from .safety import COOLDOWN, Journal, ProtectionError
+from .safety import COOLDOWN, MAX_SERVICE_WAIT, Journal, ProtectionError
 
 
 class Recovery:
@@ -68,7 +68,7 @@ class Recovery:
                 self._attempts = history(record.logins)
                 self._refreshes = history(record.refreshes)
                 self._global_refreshes = history(record.all_refreshes)
-                self._next = now + max(0, record.next_login - wall)
+                self._next = now + max(0, max(record.next_login, record.service_until) - wall)
                 self._pair_next = now + max(0, record.campus_until - wall)
                 self._failures = record.failures
             self._revision = revision
@@ -228,11 +228,13 @@ class Recovery:
         now, wall = self.clock(), self.journal.now()
         def offsets(queue, window):
             return [wall - max(0, now - t) for t in queue if 0 <= now - t < window]
+        delay = max(0, self._next - now)
         self.journal.update(
             logins=offsets(self._attempts, self.login_window),
             refreshes=offsets(self._refreshes, self.REFRESH_WINDOW),
             all_refreshes=offsets(self._global_refreshes, self.REFRESH_WINDOW),
-            next_login=wall + max(0, self._next - now), failures=self._failures, **changes,
+            next_login=wall + min(COOLDOWN, delay), failures=self._failures,
+            service_until=wall + delay if delay > COOLDOWN else 0, **changes,
         )
 
     def pin_submission(self, **changes) -> None:
@@ -251,12 +253,15 @@ class Recovery:
         self._attempts[-1] = now
         self._save_limits(**changes)
 
-    def defer_auth(self):
-        """A transient or ambiguous service reply must not arm a new action."""
+    def defer_auth(self, seconds=0):
+        """Keep a longer explicit wait. A rate limit cannot arm another action."""
         self.reset_evidence()
-        self._next = max(self._next, self.clock() + self.REFRESH_DELAYS[0])
+        delay = max(self.REFRESH_DELAYS[0], min(MAX_SERVICE_WAIT, seconds))
+        self._next = max(self._next, self.clock() + delay)
         if self.journal:
-            self._save_limits()
+            # A delayed resumption of a confirmed-offline transaction
+            # would otherwise bypass the ordinary-login cooldown.
+            self._save_limits(**({"campus": "hold"} if self.journal.record.campus == "offline" else {}))
 
     def duplicate(self, proof: object) -> None:
         if self.fast and proof == self._proof and self.count >= self.MIN_CHECKS:

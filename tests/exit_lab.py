@@ -188,13 +188,11 @@ class Desktop(WindowsProxy):
 
     def command(self, argv, **kw):
         if argv == [uu._system_tool("netstat.exe"), "-ano"]:
-            code, data = super().command(argv, **kw)
+            code, data = self.lab.table(argv, **kw)
             data += "\nTCP [::1]:61001 [::]:0 LISTENING 2000"
             if self.port_live:
                 data += f"\nTCP 127.0.0.1:8989 0.0.0.0:0 LISTENING {self.replacement}"
             if self.new_owner:
                 data += f"\nTCP [::]:8989 [::]:0 LISTENING {self.new_owner}"
             return code, data
-        if argv == [uu._system_tool("netstat.exe"), "-ano", "-p", "TCP"] and not self.port_live:
-            return 0, "TCP 0.0.0.0:5944 0.0.0.0:0 LISTENING 911"
         return super().command(argv, **kw)

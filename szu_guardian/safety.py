@@ -20,6 +20,7 @@ from .storage import atomic_save, unique_fields
 
 CAMPUS = {"ready", "logout", "offline", "login", "verify", "rejected", "hold"}
 COOLDOWN = 6 * 3600
+MAX_SERVICE_WAIT = 31 * 86400
 EXTRA_WINDOW = 1800
 EXTRA_STAGES = {"watch", "closing", "cleanup", "retry", "sent", "armed"}
 
@@ -43,6 +44,7 @@ class Record:
     prepares: int = 0
     refused: str = ""
     next_login: float = 0
+    service_until: float = 0
     failures: int = 0
     logins: list[float] = field(default_factory=list)
     refreshes: list[float] = field(default_factory=list)
@@ -81,6 +83,9 @@ class Record:
         for value in (self.stamp, self.campus_until, self.next_login, self.restore_until):
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 raise ValueError
+        if (type(self.service_until) not in (float, int) or not math.isfinite(self.service_until)
+                or self.service_until and not self.next_login < self.service_until <= self.stamp + MAX_SERVICE_WAIT + 1):
+            raise ValueError
         if (self.campus != "ready" and not self.campus_until
                 or self.campus == "rejected" and not self.refused
                 or max(self.campus_until, self.next_login) > self.stamp + COOLDOWN + 1):
@@ -101,6 +106,8 @@ def default_journal() -> Path:
 
 def _encode(record: Record) -> bytes:
     fields = asdict(record)
+    if not record.service_until:
+        fields.pop("service_until")
     if not record.previous_time:
         fields.pop("previous_time")
     if not record.extra and not record.extra_until:

@@ -67,14 +67,10 @@ def _helper_matches(main, helper):
 
 
 def _owns_listener(core, port):
-    code, table = system._run([system._system_tool("netstat.exe"), "-ano", "-p", "TCP"], timeout=1)
-    rows = system._socket_rows(table) if code == 0 else None
-    if not rows:
-        return False
-    matching = {int(row[-1]) for row in rows if row[0] == "TCP" and row[3] == "LISTENING"
-                and int(row[1].rsplit(":", 1)[-1]) == port and
-                (system._endpoint(row[1]).is_loopback or system._endpoint(row[1]).is_unspecified)}
-    return matching == {core.pid}
+    # A foreign bind on another local address need not intercept loopback.
+    # For attribution we conservatively require one owner on the whole port.
+    from .proxy_cleanup import listeners, sole_owner
+    return sole_owner(listeners(port), core.pid)
 
 
 def proxy_identity(port: int, tunnel: int) -> tuple:
@@ -99,6 +95,6 @@ def proxy_identity(port: int, tunnel: int) -> tuple:
         raise OSError("代理内核归属不明确")
     if port and not _owns_listener(core, port):
         raise OSError("应用代理端口没有对应监听")
-    if tunnel and win.tun_index() != tunnel:
+    if not win.same_tunnel(win.tun_index(), tunnel):
         raise OSError("代理虚拟网卡变化")
     return main.identity, core.identity, parent.identity

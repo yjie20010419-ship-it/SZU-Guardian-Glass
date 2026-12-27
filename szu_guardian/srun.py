@@ -201,6 +201,7 @@ class SrunLoginResult:
     rejected: bool = False
     limited: bool = False
     duplicate_code: bool = False
+    retry_after: int = 0
 
 
 class UnsafeLogin(ConnectionError):
@@ -213,6 +214,31 @@ class LoginRefused(ConnectionError):
 
 class RateLimited(ConnectionError):
     """Respect a service limit even if the remaining payload mentions login."""
+
+    def __init__(self, reason="认证服务限流", *, seconds=0):
+        super().__init__(reason)
+        self.seconds = seconds
+
+
+# Match a retry instruction, not incidental times, device counts or user IDs.
+_RETRY_WAIT = re.compile(r"(?<![0-9])([0-9]{1,8})\s*(秒钟?|分钟|小时)\s*(?:以|之)?后\s*"
+                         r"(?:再试|重试|再次尝试|再尝试|再请求|重新登录|再登录)")
+_FAST_REQUEST = re.compile(
+    r"(?:请求|登录|登陆|认证|访问|操作)\s*(?:速度)?(?:太快|过快|过于频繁)"
+    r"|(?:请求|登录|登陆|认证|访问|操作)\s*次数\s*(?:已)?(?:超限|过多|(?:超过|达到|超出)(?:了)?(?:上限|限制))"
+    r"|(?:降低|减慢|放慢)\s*(?:登录|认证|访问|请求)(?:请求)?速度|请稍候重试"
+)
+
+
+def _wait_seconds(text):
+    return max((int(value) * {"秒": 1, "秒钟": 1, "分钟": 60, "小时": 3600}[unit]
+                for value, unit in _RETRY_WAIT.findall(text)), default=0)
+
+
+def _check_http_limit(response):
+    if response.status_code == 429:
+        delay = str(getattr(response, "headers", {}).get("Retry-After", "")).strip()
+        raise RateLimited(seconds=int(delay) if re.fullmatch(r"[0-9]{1,8}", delay) else 0)
 
 
 def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
@@ -237,12 +263,15 @@ def login_reply(data: dict[str, Any], client_ip: str = "") -> SrunLoginResult:
         return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
     # An explicit frequency limit is temporary even if the same message
     # contains the generic word "limit" or an already-online marker.
-    if any(word in detail for word in (
-        "rate limit", "rate_limit", "speed_limit", "too many requests", "too_many",
-        "frequent", "frequency", "频率", "频繁", "限流", "次数过多", "操作过快",
-        "间隔太短", "间隔过短", "429",
-    )):
-        return SrunLoginResult(False, "认证服务限流", client_ip, limited=True)
+    retry_after = _wait_seconds(detail)
+    if (retry_after or _FAST_REQUEST.search(detail) or "429" in codes.values()
+            or re.search(r"\bhttp\s*429\b", detail)
+            or any(word in detail for word in (
+                "rate limit", "rate_limit", "speed_limit", "too many requests", "too_many",
+                "frequent", "frequency", "频率", "频繁", "限流", "次数过多", "操作过快",
+                "间隔太短", "间隔过短",
+            ))):
+        return SrunLoginResult(False, "认证服务限流", client_ip, limited=True, retry_after=retry_after)
     if "超出上限" in detail:
         return SrunLoginResult(False, "认证明确拒绝", client_ip, rejected=True)
     if "稍后再试" in detail:
@@ -338,8 +367,7 @@ class SrunClient:
                                    self.before_write)
         else:
             response = self._get(path, params)
-        if response.status_code == 429:
-            raise RateLimited("认证服务限流")
+        _check_http_limit(response)
         if response.status_code in (401, 403):
             raise LoginRefused("认证服务拒绝请求")
         if 300 <= response.status_code < 400:
@@ -358,8 +386,7 @@ class SrunClient:
                 if (target.scheme != "https" or target.hostname != "net.szu.edu.cn"
                         or target.port not in (None, 443) or target.username or target.password):
                     raise UnsafeLogin("认证入口已变化")
-            if response.status_code == 429:
-                raise RateLimited("认证服务限流")
+            _check_http_limit(response)
             if response.status_code not in (200, 301, 302, 303, 307, 308):
                 raise UnsafeLogin("认证入口状态不可信")
             choices = set(re.findall(r"(?<![\w])ac_id=([1-9][0-9]{0,5})(?![\w])",
@@ -381,7 +408,7 @@ class SrunClient:
                                 {"callback": "_", "username": self.username, "ip": ""})
         classification = login_reply(reply)
         if classification.limited:
-            raise RateLimited("认证服务限流")
+            raise RateLimited(seconds=classification.retry_after)
         if classification.rejected:
             raise LoginRefused("认证请求被拒绝")
         if (reply.get("error") != "ok" or reply.get("res") not in (None, "", "ok")
@@ -403,7 +430,7 @@ class SrunClient:
         })
         result = login_reply(answer)
         if result.limited:
-            raise RateLimited()
+            raise RateLimited(seconds=result.retry_after)
         if result.rejected:
             raise LoginRefused()
         return result.success and answer.get("error") == "ok"
@@ -412,11 +439,12 @@ class SrunClient:
         try:
             for path in ("/", "/index_1.html"):
                 response = self._get(path, timeout=(3, 7))
+                _check_http_limit(response)
                 search_text = response.text + " " + response.headers.get("Location", "")
                 match = re.search(r"ac_id=(\d+)", search_text)
                 if match:
                     return match.group(1)
-        except UnsafeLogin:
+        except (UnsafeLogin, RateLimited):
             raise
         except (requests.RequestException, ConnectionError):
             pass
@@ -443,8 +471,9 @@ class SrunClient:
         if online is False and auxiliary.get("error_msg") in ("not_online_error", "用户不在线"):
             auxiliary.pop("error_msg")
         verdict = login_reply({"error": "ok", **auxiliary})
-        if verdict.limited or login_reply(data).limited:
-            raise RateLimited("认证状态查询受限")
+        full = login_reply(data)
+        if verdict.limited or full.limited:
+            raise RateLimited("认证状态查询受限", seconds=max(verdict.retry_after, full.retry_after))
         valid = (isinstance(user, str) and isinstance(ip, str) and "code" not in data
                  and verdict.success
                  and (data.get("res") in ("", None, code)

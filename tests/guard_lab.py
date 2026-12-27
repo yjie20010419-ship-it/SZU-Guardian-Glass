@@ -229,6 +229,7 @@ class Lab:
         use(socket, "getaddrinfo", side_effect=forbidden)
         use(remote_guard.subprocess, "run", side_effect=self.device)
         use(win, "processes", side_effect=self.inventory)
+        use(win, "tcp_family_empty", return_value=False)
         use(win, "remote_desktop", side_effect=lambda: self.rdp)
         use(win, "owned_image", side_effect=self.image)
         use(win, "signed", side_effect=lambda path: self.trusted)

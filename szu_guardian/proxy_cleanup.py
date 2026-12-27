@@ -145,13 +145,24 @@ def listeners(port):
     return listener_rows(rows, port)
 
 
-def listener_rows(rows, port):
-    """An IPv4-only listing cannot rule out a dual-stack wildcard owner."""
+def listener_rows(rows, port, *, seen=None):
+    """Check both TCP tables even when there was only a virtual adapter."""
+    if not rows:
+        raise OSError("未能读取完整端点表")
     system = flclash.system
-    if not rows or {system._endpoint(r[1]).version for r in rows if r[0] == "TCP"} != {4, 6}:
-        raise OSError("未完整核实 IPv4 和 IPv6 监听表")
+    families = {system._endpoint(r[1]).version for r in rows if r[0] == "TCP"}
+    for family in {4, 6} - families:
+        if (seen and family in seen) or not win.tcp_family_empty(family):
+            raise OSError("未完整核实 IPv4 和 IPv6 监听表")
+    if seen is not None:
+        seen.update(families)
     return {(str(system._endpoint(r[1])), int(r[-1])) for r in rows
             if r[0] == "TCP" and r[3] == "LISTENING" and int(r[1].rsplit(":", 1)[-1]) == port}
+
+
+def sole_owner(live, pid):
+    return (any(host in ("0.0.0.0", "127.0.0.1") for host, _ in live)
+            and {owner for _, owner in live} == {pid})
 
 
 class Baseline:
@@ -168,10 +179,7 @@ class Baseline:
             raise
 
     def owned(self):
-        live = listeners(self.routing.proxy_port)
-        pid = self.core[1]
-        return (any(addr in ("0.0.0.0", "127.0.0.1") for addr, _ in live)
-                and {owner for _, owner in live} == {pid})
+        return sole_owner(listeners(self.routing.proxy_port), self.core[1])
 
     def matches(self):
         return (self.watch.unchanged() and per_user() and self.settings.belongs(self.routing)

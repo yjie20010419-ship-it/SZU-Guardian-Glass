@@ -11,6 +11,8 @@ from __future__ import annotations
 import time
 from typing import Callable
 
+from .outage_stats import is_recovery
+
 ROUTINE_ONLINE_PREFIX = "网络连接正常"
 HEARTBEAT_SECONDS = 3600.0
 
@@ -50,7 +52,10 @@ class RoutineLogFilter:
         lines = []
         if state in ("online", "offline", "stopped"):
             lines.extend(self._flush_summary())
-            self._online = state == "online"
+            # A partial path can keep the UI online without ending an
+            # outage. Persist its first confirmed recovery before merging
+            # later heartbeats, using the same rule as the records page.
+            self._online = state == "online" and is_recovery(level.upper(), message)
             self._quiet_since = self.clock() if self._online else None
         elif level in ("warning", "error"):
             # Something went wrong mid-check: close the quiet period so the

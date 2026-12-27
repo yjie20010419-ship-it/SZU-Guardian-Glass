@@ -75,12 +75,16 @@ def identify(routing) -> Target:
         raise OSError("代理实例或内核变化")
     process = next(p for p in inventory if p.identity == main)
     path = win.owned_image(process)
-    fields = ("CompanyName", "ProductName", "FileDescription", "OriginalFilename",
-              "InternalName", "FileVersion", "ProductVersion")
-    if (win.version_info(path, fields) != ("com.follow", "clash", "FlClash", "FlClash.exe",
-                                          "clash", VERSION, VERSION) or not _install_matches(path)):
+    if not registered(path):
         raise OSError("仅支持已核验的官方安装版")
     return Target(main, core, path)
+
+
+def registered(path):
+    fields = ("CompanyName", "ProductName", "FileDescription", "OriginalFilename",
+              "InternalName", "FileVersion", "ProductVersion")
+    return (win.version_info(path, fields) == ("com.follow", "clash", "FlClash", "FlClash.exe",
+                                             "clash", VERSION, VERSION) and _install_matches(path))
 
 
 def terminate_main(target, allowed):
@@ -123,11 +127,7 @@ CORE_PENDING = "FlClash 内核仍在运行，未停止内核或辅助服务"
 MAIN_PENDING = "FlClash 主程序仍在运行"
 
 
-def same_tunnel(actual, original):
-    # Use the LUID and interface GUID returned with the index. The index
-    # alone can be reused by a replacement interface.
-    return (actual == original and getattr(actual, "binding", None)
-            == getattr(original, "binding", None))
+same_tunnel = win.same_tunnel
 
 
 class ExitRoutes:
@@ -136,8 +136,10 @@ class ExitRoutes:
         self.old = original
         self.removed = not original.tunnel
         self.destinations = ()
+        self.application = {}
         self.tunnel_routes = set()
         self.returned = set()
+        self.physical_routes = {}
         self.verify(route, refresh=True, before=True)
 
     def verify(self, route, *, refresh=False, before=False, observed=None):
@@ -165,6 +167,7 @@ class ExitRoutes:
                     raise ReleaseLost("应用出口无法核实")
                 selected.update(physical)
                 selected.update(ordinary)
+                self.application[host] = tuple(ordinary)
             self.destinations = tuple(sorted(selected))
         if not self.destinations:
             raise ReleaseLost("缺少实际出口依据")
@@ -177,6 +180,14 @@ class ExitRoutes:
             if idx == old.physical:
                 if (fake and refresh or addr.version == 4 and gateway != adapter.gateway):
                     raise ReleaseLost("物理路由或虚拟地址不符")
+                # Only compare a destination with its own prior native
+                # observation. IPv6 next hops are not the IPv4 gateway.
+                # When a tunnel first disappears, learn the native path.
+                key = addr.version, addr.packed
+                native = idx, ipaddress.ip_address(gateway)
+                if (native[1].version != addr.version
+                        or self.physical_routes.setdefault(key, native) != native):
+                    raise ReleaseLost("同一目标的物理出口或下一跳已变化")
                 self.returned.add(destination)
             elif idx and idx == tunnel:
                 key = (addr.version, gateway)
@@ -200,7 +211,24 @@ def current_manual(routing):
     return bool(manual[0])
 
 
-def released(target, routing, *, route, evidence, refresh=False, baseline=None):
+def direct_settings():
+    state = proxy_cleanup._query()
+    if (state.pac or state.flags != 1 or state.effective != 1 or not proxy_cleanup.per_user()):
+        raise ReleaseLost("手动代理或自动配置状态不一致")
+    return state
+
+
+def manual_state(routing, baseline=None, expected_off=None):
+    manual = current_manual(routing)
+    if manual:
+        if not baseline or not baseline.matches():
+            raise ReleaseLost("手动代理接管、策略或设置已改变")
+    elif expected_off is None or direct_settings() != expected_off:
+        raise ReleaseLost("手动代理已关，但原目标、例外或自动配置已变化")
+    return manual
+
+
+def released(target, routing, *, route, evidence, refresh=False, baseline=None, expected_off=None):
     """Distinguish known shutdown in progress from a lost chain of evidence.
 
     Sample all relevant resources even if the original core is still
@@ -209,20 +237,11 @@ def released(target, routing, *, route, evidence, refresh=False, baseline=None):
     remaining = instances()
     if any(p.identity not in (target.instance, target.core) for p in remaining) or len(remaining) > 2:
         raise ReleaseLost("检测到其他代次的代理进程，停止本轮处理")
-    manual = current_manual(routing)
-    if manual:
-        if not baseline or not baseline.matches():
-            raise ReleaseLost("手动代理接管、策略或设置已改变")
-    else:
-        observed = proxy_cleanup._query()
-        if (observed.pac or observed.flags != 1 or observed.effective != 1
-                or not proxy_cleanup.per_user()):
-            raise ReleaseLost("手动代理或自动配置状态不一致")
-    if routing.proxy_port:
-        owners = proxy_cleanup.listeners(routing.proxy_port)
-        if owners and (not any(p.identity == target.core for p in remaining)
-                       or {pid for _, pid in owners} != {target.core[1]}):
-            raise ReleaseLost("原代理端口已被其他进程占用或归属不明")
+    manual = manual_state(routing, baseline, expected_off)
+    owners = proxy_cleanup.listeners(routing.proxy_port)
+    if owners and (not any(p.identity == target.core for p in remaining)
+                   or {pid for _, pid in owners} != {target.core[1]}):
+        raise ReleaseLost("原代理端口已被其他进程占用或归属不明")
     if evidence is None:
         raise ReleaseLost("缺少结束前出口基线")
     tunnel = evidence.verify(route, refresh=refresh)

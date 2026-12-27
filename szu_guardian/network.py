@@ -92,7 +92,16 @@ class ConnectionResult:
     all_unreachable: bool = False
     dormitory_portal: bool = False
     check_uu: bool = True
-    app_state: str = ''
+    app_state: str = ""
+    dormitory_only: bool = False  # a specific portal, no success or competing response
+
+
+class _PostReleaseVeto(Exception):
+    """Return a fresh read-only decision from the first-byte callback."""
+
+    def __init__(self, decision):
+        super().__init__("复核未确认新的独立掉线")
+        self.decision = decision
 
 
 def _format_time(timestamp: int | None) -> str:
@@ -156,6 +165,7 @@ class NetworkClient:
         self._duplicate_code = False
         self._refresh_since = None
         self._settings = None
+        self._released_login = None
         self.protection = None  # Installed once by the production MonitorController.
         self._allow_direct_setup = session is None and portal_session is None
         self.direct_route: DirectRoute | None = None
@@ -286,6 +296,7 @@ class NetworkClient:
         passed: set[str] = set()
         unreachable = 0
         dormitory_portal = False
+        clear_dorm = timeouts = 0
         for probe, response in self._probe_replies(passed):
             if self.recovery.fast and not 0 <= self.recovery.clock() - begin <= 20:
                 return ConnectionResult(False, "直连复测超时，等待下一轮", check_uu=False)
@@ -307,6 +318,9 @@ class NetworkClient:
                             unreachable += 1
                         if location.hostname == "172.30.255.42":
                             dormitory_portal = True
+                            if (not location.username and not location.password and location.scheme == "http"
+                                    and location.port == 801 and location.path == "/eportal/portal/login/"):
+                                clear_dorm += 1
             except (DirectNetworkError, OSError, ValueError) as exc:
                 # One failed DNS lookup (or an invalid/oversized answer
                 # set) must not suppress evidence from the other providers.
@@ -314,6 +328,7 @@ class NetworkClient:
                 errors.append(f"{label} {type(exc).__name__}")
                 if isinstance(exc, requests.Timeout):
                     unreachable += 1
+                    timeouts += 1
             if len(passed) >= PROBES_REQUIRED:
                 break  # two failures still require checking the third provider
 
@@ -328,6 +343,7 @@ class NetworkClient:
             False, f"直连外网不可用（{len(passed)}/{len(PROBES)} 通过，{detail}）",
             all_unreachable=unreachable == len(PROBES) + len(HTTPS_PROBES),
             dormitory_portal=dormitory_portal,
+            dormitory_only=bool(clear_dorm and clear_dorm + timeouts == len(PROBES) + len(HTTPS_PROBES)),
         )
 
     def _can_submit(self) -> bool:
@@ -339,6 +355,18 @@ class NetworkClient:
         )
 
     def _mark_submitted(self, after_pin=None) -> None:
+        if self._released_login:
+            # New, independently expired session after a completed exit.
+            # Neither a stale 302 nor the old grant authorises today's GET.
+            status, dormitory = self._released_login
+            current = self.check_connection()
+            verdict = self.protection.extra.expired_after_release(
+                self, self._settings, status, [], current, at_wire=True)
+            if verdict is not None:
+                raise _PostReleaseVeto(verdict)
+            if current.dormitory_only != dormitory:
+                raise _PostReleaseVeto(ConnectionResult(
+                    False, "认证区域已变化，等待新一轮检测", check_uu=False))
         if self.recovery.journal:
             started = self.recovery.clock()
             self.recovery.pin_submission()
@@ -371,8 +399,8 @@ class NetworkClient:
         self._status_timeout = False
         try:
             status = self._teaching_srun_client(config).status()
-        except RateLimited:
-            self.recovery.defer_auth()
+        except RateLimited as exc:
+            self.recovery.defer_auth(exc.seconds)
             notes.append("认证状态查询受限，保留冷却")
             if self.protection:
                 raise
@@ -448,7 +476,7 @@ class NetworkClient:
         self._duplicate_code = result.duplicate_code
         self._accepted = result.success
         if result.limited:
-            raise RateLimited("认证服务限流")
+            raise RateLimited(seconds=result.retry_after)
         if result.rejected:
             raise LoginRefused("教学 / 办公区认证被拒绝")
         if result.already_online:
@@ -540,7 +568,7 @@ class NetworkClient:
             state.reset_evidence()
             raise
         finally:
-            self._refresh_since = self._settings = None
+            self._refresh_since = self._settings = self._released_login = None
             state.extra_permitted = False
             state.lock.release()
 
@@ -573,6 +601,17 @@ class NetworkClient:
                 if current.dormitory_portal or not current.all_unreachable or current.connected:
                     return self.protection.extra._finish("接入区域、入口或直连状态有变化，取消追加登录", notes)
                 config = replace(config, zone=ZONE_OFFICE)
+            elif spent and config.direct_mode:
+                current = self.check_connection()
+                decision = self.protection.extra.expired_after_release(self, config, status, notes, current)
+                if decision is not None:
+                    return decision
+                self._released_login = status, current.dormitory_only
+                if current.dormitory_only:
+                    config = replace(config, zone=ZONE_DORMITORY)
+                    expired = False
+                if progress:
+                    progress("复测确认校园网认证已失效，准备普通登录…")
             elif config.zone == ZONE_AUTO:
                 # A specific dormitory portal is evidence. An SRun
                 # rejection, certificate failure or timeout is not.
@@ -580,14 +619,6 @@ class NetworkClient:
                 if current.dormitory_portal and not current.connected:
                     config = replace(config, zone=ZONE_DORMITORY)
                     expired = False
-            if expired and spent:
-                decision = self.protection.extra.expired_after_release(self, config, status, notes)
-                if decision is not None:
-                    return decision
-                # A stale portal message alone is not a new outage. Do
-                # not warn (or start another outage timer) before rechecking.
-                if progress:
-                    progress("复测确认校园网认证已失效，准备普通登录…")
         else:
             current = self.check_connection()
             if self.protection and self.recovery.extra_permitted and current.dormitory_portal:
@@ -758,8 +789,11 @@ class NetworkClient:
             login_message = self.send_login(config, progress)
             if teaching and self.protection:
                 notes.append("已提交登录请求并收到答复" if self._submitted else "登录准备阶段返回，未提交登录请求")
-        except RateLimited:
-            state.defer_auth()
+        except _PostReleaseVeto as stop:
+            state.reset_evidence()
+            return stop.decision
+        except RateLimited as exc:
+            state.defer_auth(exc.seconds)
             return ConnectionResult(False, "认证服务限流，已停止本轮操作并保留冷却",
                                     notes=tuple(notes), check_uu=False)
         except LoginRefused:

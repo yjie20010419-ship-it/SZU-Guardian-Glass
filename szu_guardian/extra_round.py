@@ -6,13 +6,13 @@ No timer, repeated click or process restart can recreate an exit request.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from . import flclash_exit as windows, proxy_cleanup, windows_state as win
 from .models import AppConfig, ZONE_AUTO, ZONE_OFFICE
 from .network import ConnectionResult
 from .paths import Diagnosis, Quality, VETO_CONNECT, application_returned, final_paths, recovery_seen
-from .remote_guard import Activity
+from .remote_guard import Activity, inspection
 from .safety import EXTRA_STAGES, EXTRA_WINDOW, ProtectionError
 from .srun import SrunStatus
 
@@ -36,9 +36,13 @@ class Incident:
     reason: str = ""
     terminated: bool = False
     baseline: proxy_cleanup.Baseline | None = None
+    # Keep the full in-memory comparison even after closing the one-use
+    # change notification handle. No server, bypass or address goes to disk.
+    expected_off: proxy_cleanup.Settings | None = None
     routes: windows.ExitRoutes | None = None
     core_gone: bool = False
     revoked: str = ""
+    tcp_seen: set[int] = field(default_factory=set)
 
     def disarm(self):
         if self.baseline is not None:
@@ -78,13 +82,54 @@ class ExtraRound:
                         i.revoked = "原内核消失后又检测到内核进程"
                         return
                     i.core_gone |= not live
-            if i.original.proxy_port:
-                listeners = proxy_cleanup.listener_rows(rows, i.original.proxy_port)
-                if (before and not any(host in ("0.0.0.0", "127.0.0.1") for host, _ in listeners)
-                        or listeners and (i.core_gone or {pid for _, pid in listeners} != {i.target.core[1]})):
-                    i.revoked = "末检发现代理监听或归属已变化"
+                if before:
+                    parent = i.original.owner[2]
+                    core = table[i.target.core[1]]
+                    if (core.parent != parent[1] or not table.get(parent[1])
+                            or table[parent[1]].identity != parent):
+                        i.revoked = "末检发现内核父进程或服务身份已变化"
+                        return
+            listeners = proxy_cleanup.listener_rows(rows, i.original.proxy_port, seen=i.tcp_seen)
+            pid = i.target.core[1]
+            if (before and i.original.proxy_port and not proxy_cleanup.sole_owner(listeners, pid)
+                    or listeners and (i.core_gone or {owner for _, owner in listeners} != {pid})):
+                i.revoked = "末检发现代理监听或归属已变化"
         except (OSError, TypeError, ValueError, AttributeError):
             i.revoked = "末检进程或监听信息不完整"
+
+    def _last_snapshot(self):
+        """One final pair of process lists bracketing ONE full TCP/UDP table.
+
+        The same sample has to satisfy RemoteGuard and exit ownership.
+        After this point no separate netstat or process list may supersede
+        either vote. No raw table or PID is written to the journal.
+        """
+        i = self.incident
+        if not i:
+            return self.flow.remote.immediate()
+        count = 0
+
+        def check(first, second, rows):
+            nonlocal count
+            self.observe_system(first, second, rows)
+            if i.revoked:
+                return
+            if i.terminated and not i.core_gone:
+                i.revoked = "末检发现内核尚未退出"
+                return
+            if not i.terminated and i.original.owner[2] != i.target.instance:
+                helper = second[i.original.owner[2][1]]
+                if not windows.flclash._helper_matches(i.target.path, helper):
+                    i.revoked = "末检发现内核服务的归属已变化"
+                    return
+            count += 1
+
+        token = inspection.set(check)
+        try:
+            return (self.flow.remote.immediate() and count == 1 and not i.revoked
+                    and self.incident is i)
+        finally:
+            inspection.reset(token)
 
     def _live(self, client):
         i = self.incident
@@ -108,6 +153,9 @@ class ExtraRound:
         self.state.reset_evidence()
         if self.book.record.extra in EXTRA_STAGES:
             self.book.update(extra="spent", extra_until=0, campus="ready" if recovered else "verify")
+        elif self.book.record.extra == "spent" and self.book.record.campus == "offline":
+            self.flow.abandon()
+            reason += "。已确认本机离线，未提交补登，请在本机手动登录"
         if recovered:
             self.state.recovered()
             return ConnectionResult(True, "网络连接正常，国内直连与应用均已复测通过。" + reason,
@@ -170,15 +218,20 @@ class ExtraRound:
                                  ctx.access_id, target, now + EXTRA_WINDOW, now)
         self.last_hold = ""
         self.incident.routes = routes
-        if last.routing.proxy_port:
-            try:
-                self.incident.baseline = proxy_cleanup.Baseline(last.routing, target)
-            except (OSError, ValueError):
-                return self._finish("未核实当前用户默认连接和代理监听归属，未结束 FlClash", notes)
+        try:
+            if last.routing.proxy_port:
+                baseline = self.incident.baseline = proxy_cleanup.Baseline(last.routing, target)
+                self.incident.expected_off = replace(baseline.settings, flags=proxy_cleanup.DIRECT,
+                                                     effective=proxy_cleanup.DIRECT)
+            else:
+                self.incident.expected_off = windows.direct_settings()
+                windows.manual_state(last.routing, expected_off=self.incident.expected_off)
+        except (OSError, ValueError):
+            return self._finish("未核实当前用户默认连接和代理监听归属，未结束 FlClash", notes)
         self.state.reset_evidence()
         return self._result("首轮重登已确认，国内应用多站仍不通。下一轮复核远控和 FlClash 后再决定是否退出", notes)
 
-    def expired_after_release(self, client, cfg, status, notes):
+    def expired_after_release(self, client, cfg, status, notes, current, *, at_wire=False):
         """A spent exit cannot turn stale offline replies into a new login.
 
         Re-probe even after a restart. A *new* real outage may still take
@@ -186,9 +239,10 @@ class ExtraRound:
         """
         route = client.direct_route
         if not route or not cfg.direct_mode:
-            return None
+            return self._result("未确认真实校园出口，等待重新检测", notes)
         started = self.state.clock()
-        client._fresh_sessions()
+        if not at_wire:
+            client._fresh_sessions()
         report = self.flow.paths(route, outage=True)
         notes.append(report.label())
         if (client.cancelled() or not route.current() or not 0 <= self.state.clock() - started <= 45):
@@ -201,7 +255,22 @@ class ExtraRound:
             available = report.app is Quality.UP or report.direct is Quality.UP
             return ConnectionResult(available, report.label() + "。未确认新的整体断网，暂不登录",
                                     notes=tuple(notes), check_uu=False)
-        latest = self.flow._fresh_status(client, cfg, notes)
+        if not current.all_unreachable and not (current.dormitory_only and cfg.zone == ZONE_AUTO):
+            return self._result("认证入口存在冲突或可用路径，等待重新检测", notes)
+        if at_wire:
+            # Do not recycle the ePortal or SRun socket awaiting release.
+            from .srun import RateLimited, SrunClient
+            import requests
+            try:
+                with route.session() as session:
+                    latest = SrunClient(cfg.username, cfg.password, session,
+                                        expected_ip=route.source_ip).status()
+            except RateLimited:
+                raise
+            except (OSError, requests.RequestException, ValueError):
+                return self._result("提交前无法确认认证状态，等待下一次检测", notes)
+        else:
+            latest = self.flow._fresh_status(client, cfg, notes)
         if (not status.local_offline(route.source_ip) or not latest or not latest.local_offline(route.source_ip)
                 or client.cancelled() or not self.flow.link(route, report.routing)
                 or not 0 <= self.state.clock() - started <= 45):
@@ -240,7 +309,7 @@ class ExtraRound:
         if self.state.clock() - end > 1:
             # A slow ownership check can hide a just-restored application
             # route. Only the app has to be down after a verified pair.
-            if application_returned(route, i.original):
+            if application_returned(route, i.routes):
                 return self._finish("应用已响应或状态变化，不结束 FlClash", notes)
             if not 0 <= self.state.clock() - end <= 3:
                 return self._result("复核用时过长，保留代理，等待下一次新观察", notes)
@@ -253,11 +322,12 @@ class ExtraRound:
         def allowed():
             i.routes.verify(route, before=True)
             if not (self._current(client, cfg) and self.book.record.extra == "closing"
-                    and self.flow.remote.immediate() and self._live(client)):
+                    and self._last_snapshot() and self._live(client)):
                 return False
             i.routes.verify(route, before=True)
-            return (windows.identify(i.original) == i.target
-                    and (not i.baseline or i.baseline.owned() and i.baseline.matches())
+            return (windows.registered(i.target.path)
+                    and windows.manual_state(i.original, i.baseline, i.expected_off) == bool(i.original.proxy_port)
+                    and win.same_tunnel(win.tun_index(), i.original.tunnel)
                     and self.flow.remote.fresh_signals(0.75)
                     and self._live(client) and 0 <= self.state.clock() - end <= 4)
 
@@ -313,8 +383,7 @@ class ExtraRound:
 
             def ready():
                 return (self.book.load().extra == "cleanup" and physical()
-                        and self.flow.remote.immediate() and self._live(client)
-                        and not windows.instances() and not proxy_cleanup.listeners(original.proxy_port)
+                        and self._last_snapshot() and self._live(client)
                         and physical() and self.flow.remote.fresh_signals(0.75)
                         and self._live(client) and 0 <= self.state.clock() - start <= 6)
 
@@ -337,8 +406,12 @@ class ExtraRound:
 
     def _blocked(self, route, *, refresh=False):
         i = self.incident
-        reason = windows.released(i.target, i.original, route=route, evidence=i.routes,
-                                  refresh=refresh, baseline=i.baseline)
+        try:
+            reason = windows.released(i.target, i.original, route=route, evidence=i.routes,
+                                      refresh=refresh, baseline=i.baseline, expected_off=i.expected_off)
+        except (OSError, TypeError, ValueError) as exc:
+            i.revoked = str(exc) if isinstance(exc, windows.ReleaseLost) else "出口、系统设置或监听表无法核对"
+            raise
         if (reason != windows.CORE_PENDING and reason != windows.MANUAL_PENDING
                 and i.baseline and i.terminated):
             i.disarm()
@@ -373,7 +446,7 @@ class ExtraRound:
                     return self._cleanup(client, cfg, status, notes, sample)
                 return self._finish("手动代理再次启用，不继续处理。" + sample.label(), notes)
             if blocked == windows.CORE_PENDING and i.baseline:
-                active = windows.current_manual(i.original)
+                active = windows.manual_state(i.original, i.baseline, i.expected_off)
                 if active and not i.baseline.matches():
                     return self._finish("系统代理设置发生变化。" + sample.label(), notes)
                 if not active:
@@ -465,16 +538,18 @@ class ExtraRound:
         """Revalidate the original native path without another DNS/HTTP wait."""
         i, route = self.incident, client.direct_route
         if not i:
-            return previous.extra != "armed"
+            return previous.extra != "armed" and self._last_snapshot()
         try:
+            if not self._last_snapshot():
+                return False
             if (i.revoked or client.cancelled() or route.adapter != i.adapter
-                    or self._blocked(route)
+                    or windows.manual_state(i.original, expected_off=i.expected_off) or i.routes.verify(route)
                     or previous.extra_until and self.book.now() >= previous.extra_until):
                 i.revoked = i.revoked or "提交时代理、网卡或追加许可已变化"
                 return False
             return not i.revoked and self.state.clock() < i.deadline and not client.cancelled()
         except (OSError, ValueError, AttributeError):
-            i.revoked = "提交时出口或系统代理状态无法核对"
+            i.revoked = "提交时出口、代理目标或例外无法核对，请在本机检查并按需手动登录"
             return False
 
     def before_ordinary(self, client, cfg, refresh):
@@ -500,7 +575,7 @@ class ExtraRound:
         if not self._current(client, cfg) or self.flow.remote.confirm() is not Activity.IDLE:
             raise ProtectionError("远控或网络状态变化，停止追加登录")
         def permitted():
-            return (self.flow.remote.immediate() and self.after_pin(client, self.book.record)
+            return (self.after_pin(client, self.book.record)
                     and self.flow.remote.fresh_signals(0.75) and self._live(client)
                     and 0 <= self.state.clock() - start <= 16 and 0 <= self.state.clock() - end <= 4)
 

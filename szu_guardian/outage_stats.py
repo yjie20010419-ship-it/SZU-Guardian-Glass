@@ -51,7 +51,7 @@ def _is_down(level: str, message: str) -> bool:
     return level in ("WARNING", "ERROR") and any(marker in message for marker in DOWN_MARKERS)
 
 
-def _is_up(level: str, message: str) -> bool:
+def is_recovery(level: str, message: str) -> bool:
     # An accepted login or a diagnostic about only one path is insufficient.
     return level == "SUCCESS" and (message in VERIFIED_DUAL or any(marker in message for marker in UP_MARKERS))
 
@@ -68,7 +68,7 @@ def compute_day(
         if started is None:
             if _is_down(level, message):
                 started = stamp
-        elif _is_up(level, message) or any(marker in message for marker in STOP_MARKERS):
+        elif is_recovery(level, message) or any(marker in message for marker in STOP_MARKERS):
             stats.outages.append(Outage(started, stamp))
             started = None
     if started is not None:

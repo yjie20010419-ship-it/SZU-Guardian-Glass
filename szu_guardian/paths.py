@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .direct_network import DirectNetworkError, DirectRoute, FAKE_IP_NETWORK
+from .direct_network import DirectNetworkError, DirectRoute, FAKE_IP_NETWORK, _resolving_connection
 
 MS_HOST = "www.msftconnecttest.com"
 DOMESTIC = ("connectivitycheck.platform.hicloud.com", "wifi.vivo.com.cn")
@@ -45,6 +45,12 @@ class Routing:
     # Captures changes to the original user preferences, not labels in logs.
     bypass: tuple[str, ...] = field(default=(), repr=False)
     owner: tuple = field(default=(), repr=False)
+    # Captured separately because int subclasses compare/print by index.
+    # astuple() includes this in the per-transaction opaque binding.
+    tunnel_binding: tuple = field(init=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "tunnel_binding", getattr(self.tunnel, "binding", ()))
 
     @property
     def verified(self):
@@ -187,7 +193,7 @@ def inspect_routing(route: DirectRoute) -> Routing:
     return routing
 
 
-def _observe_headers(session, url, proxy):
+def _observe_headers(session, url, proxy, app_address=None):
     """Remember a parsed status if the remaining headers time out.
 
     Requests normally exposes an identical ReadTimeout with or without
@@ -199,6 +205,12 @@ def _observe_headers(session, url, proxy):
     scheme = urlsplit(url).scheme
     pool = manager.pool_classes_by_scheme[scheme]
     connection = pool.ConnectionCls
+    if app_address is not None:
+        # Only select the TCP address. Use the standard unbound adapter,
+        # route, Host, SNI, certificate verification and response parser.
+        if proxy:
+            raise DirectNetworkError("不能绕过应用代理")
+        connection = _resolving_connection(connection, lambda _: app_address)
     partial = []
 
     class ProbeResponse(connection.response_class):
@@ -217,20 +229,20 @@ def _observe_headers(session, url, proxy):
 
 
 def _one(route: DirectRoute, routing: Routing, host: str, *, direct: bool, tls: bool,
-         veto_timeout: float | None = None):
+         veto_timeout: float | None = None, exit_veto=False, app_address=None):
     # New socket, DNS and headers on each check. A long-lived connection
     # can survive a FlClash pause. It cannot certify the new path.
     suffix = "/connecttest.txt" if host == MS_HOST else "/generate_204"
     url = ("https://" if tls else "http://") + host + suffix
     port = 0 if direct else routing.proxy_for(host)
     timeout = ((2.5, 3.5) if veto_timeout is None else
-               (veto_timeout, min(VETO_READ, 2 * veto_timeout)))
+               (veto_timeout, 0.85 if exit_veto else min(VETO_READ, 2 * veto_timeout)))
 
     def visit(session):
         session.trust_env = False
         if port:
             session.proxies = {scheme: f"http://127.0.0.1:{port}" for scheme in ("http", "https")}
-        partial = _observe_headers(session, url, session.proxies.get("http"))
+        partial = _observe_headers(session, url, session.proxies.get("http"), app_address)
         try:
             with session.get(url, allow_redirects=False, stream=True, timeout=timeout,
                              headers={"Connection": "close", "Cache-Control": "no-store, no-cache"}) as reply:
@@ -366,13 +378,26 @@ def final_paths(route: DirectRoute, expected: Diagnosis, *, offline: bool) -> bo
     return all(_expected_failure(direct, outcome, expected) for direct, outcome in answers)
 
 
-def application_returned(route: DirectRoute, expected: Routing) -> bool:
+def application_returned(route: DirectRoute, routes) -> bool:
     """A bounded app-only recovery veto after the full two-path measurement."""
     if not route.current() or not route.fresh_answers(DOMESTIC):
         return True
-    with ThreadPoolExecutor(max_workers=len(DOMESTIC) * 2, thread_name_prefix="guardian-app") as pool:
-        work = [pool.submit(_one, route, expected, host, direct=False, tls=tls,
-                            veto_timeout=VETO_CONNECT) for host in DOMESTIC for tls in (True, False)]
+    # urllib3 otherwise applies the connect timeout once per A/AAAA
+    # answer in series. Do not cut the tail off the application's DNS list.
+    # Respect a manual proxy's own resolution. A timeout here is never a
+    # replacement for the preceding complete multi-site outage evidence.
+    # The caller has just validated these system DNS answers, their
+    # interfaces and next hops. Recheck those routes at the action boundary.
+    expected = routes.old
+    jobs = []
+    for host in DOMESTIC:
+        targets = (None,) if expected.proxy_for(host) else routes.application.get(host)
+        if not targets or len(targets) > 16:
+            return True
+        jobs.extend((host, tls, address) for address in targets for tls in (True, False))
+    with ThreadPoolExecutor(max_workers=min(12, len(jobs)), thread_name_prefix="guardian-app") as pool:
+        work = [pool.submit(_one, route, expected, host, direct=False, tls=tls, app_address=address,
+                            veto_timeout=VETO_CONNECT, exit_veto=True) for host, tls, address in jobs]
         observations = [job.result() for job in work]
     return (not route.current() or any(result not in (None, Quality.DOWN, Quality.PROXY_ERROR)
                                         for result in observations))

@@ -56,6 +56,55 @@ class ReplyTests(TestCase):
                 finally:
                     self.doCleanups()
 
+    def test_conflicting_chinese_throttle_hints_are_not_online_or_password_evidence(self):
+        for text in ("登录请求次数超限，请60秒后再试", "登录请求过快，请稍候重试", "请在60秒后重试",
+                     "请降低请求速度", "访问次数已超过上限", "认证请求过于频繁", "请等待 12 分钟后重新登录"):
+            for key in ("message", "msg", "error_msg", "suc_msg", "error", "res"):
+                with self.subTest(text=text, field=key):
+                    reply = login_reply({"error": "ok", "res": "ip_already_online_error", key: text})
+                    self.assertTrue(reply.limited)
+                    self.assertFalse(reply.success or reply.duplicate_code or reply.rejected)
+        for text in ("本月登录次数 429 次", "本次登录成功", "登录请求已受理", "欢迎使用，计时60秒"):
+            with self.subTest(text=text):
+                self.assertTrue(login_reply({"error": "ok", "message": text}).success)
+        for text in ("账号设备数达到上限", "账号余额不足", "密码错误，请60秒后重试"):
+            self.assertTrue(login_reply({"error": "ok", "msg": text}).rejected)
+
+    def test_limit_during_late_status_or_offline_confirmation_survives_restart(self):
+        for payload in ({"message": "登录请求次数超限，请60秒后再试"},
+                        {"msg": "登录请求过快，请稍候重试"}, {"suc_msg": "请降低请求速度"}):
+            for late in ("logout", "offline", "login", "refresh"):
+                with self.subTest(payload=payload, late=late):
+                    try:
+                        lab = Lab(self)
+                        if late == "refresh":
+                            lab.ordinary = {"error": "ip_already_online_error", **payload}
+                        elif late == "offline":
+                            lab.on_logout = lambda: lab.extra_status.update(payload)
+                        else:
+                            def before(action):
+                                if action == late:
+                                    lab.extra_status.update(payload)
+                            lab.before_wire = before
+                        lab.run(5)
+                        expected = ["refresh"] + (["logout"] if late in ("offline", "login") else [])
+                        self.assertEqual(lab.actions, expected)
+                        self.assertFalse(lab.state.journal.load().refused)
+                        self.assertGreater(lab.state.journal.record.next_login, lab.wall())
+                        lab.extra_status.clear()
+                        lab.before_wire = None
+                        lab.restart()
+                        lab.run(2)
+                        self.assertEqual(lab.actions, expected)
+                        if late in ("logout", "refresh"):
+                            lab.clock.sleep(86400)
+                            lab.restart()
+                            lab.ordinary = {"error": "ip_already_online_error"}
+                            lab.run(5)
+                            self.assertEqual(lab.actions, expected + ["refresh", "logout", "login"])
+                    finally:
+                        self.doCleanups()
+
     def test_rate_limit_and_inconsistent_identity_in_last_status_prevent_logout(self):
         for change in ({"error_msg": "too many requests"}, {"error_msg": "speed_limit_error"},
                        {"message": "请求频率超限"}, {"suc_msg": "请求频率超限"},
@@ -100,6 +149,82 @@ class ReplyTests(TestCase):
                     self.assertEqual(lab.actions, ["refresh", "logout"])
                 finally:
                     self.doCleanups()
+
+    def test_watch_and_second_logout_limits_burn_the_remaining_incident(self):
+        from exit_lab import Desktop
+        for stage in ("watch", "second logout"):
+            with self.subTest(stage=stage):
+                try:
+                    desk = Desktop(self)
+                    lab = desk.lab
+                    desk.on_close = desk.leave_proxy
+                    desk.after_write = lambda: setattr(lab, "app", "timeout")
+                    injected = []
+                    def limited():
+                        if not injected:
+                            injected.append(list(lab.actions))
+                        lab.extra_status["message"] = "登录请求次数超限，请60秒后再试"
+                    def status():
+                        if stage == "watch" and lab.state.journal.record.extra == "watch":
+                            limited()
+                    def wire(action):
+                        if stage == "second logout" and action == "logout" and len(lab.actions) == 6:
+                            limited()
+                    lab.pre_status, lab.before_wire = status, wire
+                    lab.run(18)
+                    expected = ["refresh", "logout", "login"]
+                    if stage == "second logout":
+                        expected += ["close", "manual-off", "refresh"]
+                    self.assertEqual(injected, [expected])
+                    self.assertEqual(lab.actions, expected)
+                    self.assertEqual(lab.state.journal.load().extra, "spent")
+                    self.assertFalse(lab.state.journal.record.refused)
+                    lab.extra_status.clear()
+                    lab.restart()
+                    lab.run(5)
+                    self.assertEqual(lab.actions, expected)
+                finally:
+                    self.doCleanups()
+
+    def test_longer_service_delays_survive_controller_restart(self):
+        from types import SimpleNamespace
+        from szu_guardian.srun import _check_http_limit, RateLimited
+        with self.assertRaises(RateLimited) as rejected:
+            _check_http_limit(SimpleNamespace(status_code=429, headers={"Retry-After": "930"}))
+        self.assertEqual(rejected.exception.seconds, 930)
+        for text, seconds in (("请等待 12 分钟后重新登录", 720), ("请在8小时后重试", 28800)):
+            with self.subTest(text=text):
+                try:
+                    lab = Lab(self)
+                    lab.online = False
+                    lab.extra_status.update(message=text)
+                    lab.tick()
+                    self.assertFalse(lab.actions)
+                    self.assertFalse(lab.state.journal.load().refused)
+                    lab.extra_status.clear()
+                    lab.clock.sleep(seconds - 10)
+                    lab.restart()
+                    lab.tick()
+                    self.assertFalse(lab.actions)
+                    lab.clock.sleep(11)
+                    lab.restart()
+                    lab.tick()
+                    self.assertEqual(lab.actions, ["ordinary"])
+                finally:
+                    self.doCleanups()
+
+    def test_limit_during_a_waiting_pair_disarms_unattended_resumption(self):
+        lab = Lab(self)
+        postpone(lab)
+        self.assertEqual(lab.state.journal.record.campus, "offline")
+        lab.extra_status.update(msg="登录请求过快，请稍候重试")
+        lab.tick()
+        self.assertEqual(lab.state.journal.load().campus, "hold")
+        lab.extra_status.clear()
+        lab.restart()
+        lab.run(6)
+        self.assertEqual(lab.actions, ["refresh", "logout"])
+        self.assertFalse(lab.state.journal.record.refused)
 
     def test_expired_session_limit_has_backoff_without_permanent_lock(self):
         lab = Lab(self)

@@ -140,6 +140,63 @@ class ReloginOutageTests(unittest.TestCase):
                 finally:
                     self.doCleanups()
 
+    def test_first_full_success_after_partial_or_unknown_is_never_coalesced(self):
+        from exit_lab import Desktop
+        for transient in ("direct", "application", "unknown"):
+            with self.subTest(transient=transient):
+                try:
+                    desk = Desktop(self)
+                    lab = desk.lab
+                    app = self.preview(lab)
+                    desk.on_close = desk.leave_proxy
+
+                    def cleared():
+                        lab.direct = lab.app = "ok"
+                    desk.after_write = cleared
+                    samples = {}
+
+                    def receive(n):
+                        app._poll()
+                        app._refresh_stats()
+                        rows = app.local_log.read_entries()
+                        samples[n] = (int(lab.clock()), outage_stats.compute_day(BASE.date(), rows))
+                        if n == 8:
+                            lab.online = False
+                        if n == 10:
+                            lab.direct = lab.app = "timeout"
+                        if n == 12:
+                            if transient == "direct":
+                                lab.direct = "ok"
+                            elif transient == "application":
+                                lab.app = "ok"
+                            else:
+                                lab.direct = lab.app = "intercept"
+                        if n == 15:
+                            lab.direct = lab.app = "ok"
+
+                    lab.run(20, receive)
+                    self.assertEqual(lab.actions, ["refresh", "logout", "login", "close", "manual-off"])
+                    self.assertEqual(lab.uu_calls, 0)
+                    for n in range(11, 16):
+                        self.assertEqual(samples[n][1].count, 2)
+                        self.assertTrue(samples[n][1].outages[-1].ongoing)
+                    t0, t1 = samples[11][0], samples[16][0]
+                    for n in range(16, 21):
+                        day = samples[n][1]
+                        self.assertEqual(day.count, 2)
+                        self.assertFalse(day.outages[-1].ongoing)
+                        self.assertEqual(day.outages[-1].seconds, t1 - t0)
+                    lab.clock.sleep(600)
+                    app.local_log = local_log.LocalLog(app.local_log.directory)
+                    app._refresh_stats()
+                    self.assertNotIn("仍未恢复", app.stats_today.text())
+                    entries = app.local_log.read_entries()
+                    self.assertEqual(outage_stats.compute_day(BASE.date(), entries), samples[16][1])
+                    self.assertEqual(sum(t >= BASE + dt.timedelta(seconds=t1) and level == "SUCCESS"
+                                         and m.startswith("网络连接正常") for t, level, m in entries), 1)
+                finally:
+                    self.doCleanups()
+
     def test_login_acceptance_partial_access_or_failure_never_ends_the_outage(self):
         for condition in ("direct", "app", "no-internet", "still", "rejected"):
             with self.subTest(condition=condition):

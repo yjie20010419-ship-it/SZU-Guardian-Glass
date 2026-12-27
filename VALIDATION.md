@@ -4,7 +4,7 @@
 
 ## 复现方法
 
-在源码根目录打开单独的 PowerShell 窗口，先准备好 [README](README.md) 中的 Python 环境。精确复现依赖版本时可使用 `requirements-lock.txt`。构建用 Python 3.14、PyInstaller 6、PySide6。若依赖已安装，下列步骤不需下载。
+在源码根目录打开单独的 PowerShell 窗口，先准备好 [README](README.md) 中的 Python 环境。精确复现依赖版本时可使用 `requirements-lock.txt`。构建用 CPython 3.14.8、PyInstaller 6.22.3、PySide6 Essentials 6.12.0。默认脚本按范围安装依赖。锁定依赖版本也不保证两次构建逐字节相同。若依赖已安装，下列步骤不需下载。
 
 ```powershell
 $py = (Resolve-Path .\.venv-build\Scripts\python.exe).Path
@@ -67,6 +67,9 @@ if ($LASTEXITCODE) { throw 'Tests failed' }
 | `test_protocol_limits` | 限流、未知错误和矛盾回包，冷恢复的会话时间，跨重启滚动一小时实发限额，手动授权有效期 |
 | `test_relogin_outage_stats` | 调度、离屏 Qt、正常日志合并和重新读取，成功恰好结束一次，只有认证或一路可达时仍不结束 |
 | `test_exit_continuity` | 原接管正常收尾与中途替换、双栈监听完整性、提交前复核、区域切换、注销许可撤销及代理位单向读回 |
+| `test_exit_snapshot`、`test_exit_transport` | 结束、代理清理和追加认证共用末次端点表。覆盖监听接替、远控接入、缺失地址族、明确空表和同编号虚拟接口换代 |
+| `test_exit_off`、`test_released_regions` | 关闭后代理设置短暂变化、同一目标 IPv6 下一跳改变、自动区域冲突、HTTPS 回退、真实新掉线 |
+| `test_exit_dns` | 仅虚拟网卡接管时，末次复核使用刚核实的应用地址。五个地址全超时、仅末地址恢复、响应头延迟、临提交取消和远控接入 |
 | `test_exit_schedule` | 慢门户、双地址混合超时、写记录时重新接入远控、旧离线提示与真实新掉线 |
 | `test_extra_round` | 主进程代次、用户和安装核验，结束与写入最多一次，残留、重启、远控、手动改动和追加一轮 |
 | `test_protected_ui` | 附加选项默认关及热更新，暂停未保存的首页和托盘提醒，重试后消警，离线许可入口 |

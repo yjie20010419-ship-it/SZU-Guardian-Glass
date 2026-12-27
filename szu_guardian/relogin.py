@@ -33,7 +33,7 @@ def checked_link(route, routing) -> bool:
     from .flclash import proxy_identity
     return (routing.verified and proxy_identity(routing.proxy_port, routing.tunnel) == routing.owner
             and windows_proxy() == (routing.proxy_port, routing.bypass)
-            and win.tun_index() == routing.tunnel)
+            and win.same_tunnel(win.tun_index(), routing.tunnel))
 
 
 def _same(status, initial, route):
@@ -295,8 +295,7 @@ class ProtectedFlow:
             # Take the final endpoint snapshot AFTER the durable intent.
             # Only a veto inside this same first-byte callback can return
             # an unused reservation. A crash keeps the conservative intent.
-            if (client.cancelled() or not self.remote.immediate()
-                    or not self.extra.after_pin(client, previous)):
+            if client.cancelled() or not self.extra.after_pin(client, previous):
                 return False
             return (not client.cancelled() and 0 <= self.state.clock() - commit <= self.state.COMMIT_MARGIN
                     and self.state.clock() < ctx.deadline and self.remote.fresh_signals(0.75)
@@ -388,6 +387,8 @@ class ProtectedFlow:
             self.state.reject(cfg.username, cfg.password)
             return self._stop("认证被拒绝，已停试。请在本机检查并更新账号或密码", notes)
         except (ProtectionError, OSError, requests.RequestException, ValueError) as exc:
+            if isinstance(exc, RateLimited):
+                self.state.defer_auth(exc.seconds)
             reason = ("认证服务限流，已停试" if isinstance(exc, RateLimited) else
                       str(exc) if isinstance(exc, ProtectionError) else "认证入口或网络未确认")
             if not ctx.logout_written:
@@ -453,6 +454,8 @@ class ProtectedFlow:
             return self._stop("认证被拒绝，已停试。请检查并更新账号或密码", notes)
         except (ProtectionError, OSError, requests.RequestException, ValueError) as exc:
             self.abandon()
+            if isinstance(exc, RateLimited):
+                self.state.defer_auth(exc.seconds)
             reason = ("认证服务限流" if isinstance(exc, RateLimited) else
                       str(exc) if isinstance(exc, ProtectionError) else "认证入口或网络已变化")
             return self._stop(reason + "。请在本机检查校园网并按需手动登录，不重复注销", notes)
@@ -488,7 +491,7 @@ class ProtectedFlow:
                 if reply.rejected:
                     raise LoginRefused()
                 if reply.limited:
-                    raise RateLimited()
+                    raise RateLimited(seconds=reply.retry_after)
                 if not ctx.login_written:
                     raise ProtectionError("登录前置条件不满足")
                 confirmed = reply.success
@@ -598,7 +601,9 @@ class ProtectedFlow:
                                         prior_tag=record.previous, prior_time=prior_time)
             self.pending = ctx
             return self._restore(client, cfg, ctx, notes, progress)
-        except (OSError, ValueError, requests.RequestException):
+        except (OSError, ValueError, requests.RequestException) as exc:
+            if isinstance(exc, RateLimited):
+                self.state.defer_auth(exc.seconds)
             self.abandon()
             return self._stop("无法核实原认证入口，已停止补登。请在本机手动登录", notes)
         finally:

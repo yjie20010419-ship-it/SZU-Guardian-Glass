@@ -26,6 +26,25 @@ def api(lib, name, result, *types):
     return fn
 
 
+def tcp_family_empty(version: int) -> bool:
+    """Only an explicitly successful native query can establish an empty family.
+
+    A truncated text listing cannot. A populated or oversized table, an
+    unsupported API or a failed query is never evidence of absence.
+    """
+    family = {4: socket.AF_INET, 6: socket.AF_INET6}[version]
+    get = api(dll("iphlpapi"), "GetExtendedTcpTable", w.DWORD,
+              c.c_void_p, c.POINTER(w.DWORD), w.BOOL, w.ULONG, w.ULONG, w.ULONG)
+    # TCP_TABLE_OWNER_PID_ALL includes both listeners and active sockets.
+    # We need only the row count, not the endpoint or process information.
+    data = c.create_string_buffer(256)
+    size = w.DWORD(c.sizeof(data))
+    count = w.DWORD.from_buffer(data)
+    count.value = 0xffffffff
+    code = get(data, c.byref(size), False, family, 5, 0)
+    return code == 0 and c.sizeof(count) <= size.value <= c.sizeof(data) and count.value == 0
+
+
 def single_adapter(adapter):
     from .direct_network import windows_adapter_dns_configs
     return windows_adapter_dns_configs() == [adapter]
@@ -65,6 +84,12 @@ class TunnelIndex(int):
 
     def __getnewargs__(self):
         return self.binding
+
+
+def same_tunnel(actual, original):
+    # Full binding, not just an interface index which the OS can reuse.
+    return (actual == original and getattr(actual, "binding", None)
+            == getattr(original, "binding", None))
 
 
 def tun_index() -> int:

@@ -90,9 +90,9 @@ class WindowsProxy:
         return uu.ServiceState(4, self.lab.service_pid)
 
     def command(self, argv, **kw):
-        if argv == [uu._system_tool("netstat.exe"), "-ano", "-p", "TCP"]:
-            assert kw["timeout"] == 1
-            rows = ["TCP 127.0.0.1:8989 0.0.0.0:0 LISTENING 930",
+        if argv == [uu._system_tool("netstat.exe"), "-ano"]:
+            code, data = self.lab.table(argv, **kw)
+            rows = [data, "TCP [::1]:61001 [::]:0 LISTENING 2000","TCP 127.0.0.1:8989 0.0.0.0:0 LISTENING 930",
                     "TCP 127.0.0.1:8989 127.0.0.1:62011 ESTABLISHED 930",
                     "TCP 10.42.0.11:62012 1.0.0.1:443 ESTABLISHED 930"]
             if self.conflict:
