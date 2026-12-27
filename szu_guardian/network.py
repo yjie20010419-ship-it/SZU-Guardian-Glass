@@ -664,6 +664,8 @@ class NetworkClient:
                     # disabled. A successful ordinary check may bypass the
                     # system proxy. Measure availability without authenticating.
                     self.recovery.reset_evidence()
+                    if current.all_unreachable and status and status.online and len(status.devices) > 1:
+                        notes.append("账号有其他设备在线，本轮只复测国内访问，不提交认证")
                     decision = self._access_guard(notes, connected=current.connected)
                     if decision is not None:
                         return decision
